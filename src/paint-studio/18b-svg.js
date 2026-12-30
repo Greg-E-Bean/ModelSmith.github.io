@@ -1,6 +1,6 @@
       // ── SVG: the format Illustrator, Inkscape and laser cutters share ────────
       const n2 = (v) => String(Math.round(v * 100) / 100);
-      const xml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+      const xml = (s) => String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
       function svgPathData(s) {
         return contours(toPath(s)).map(({ pts, closed }) => {
           let d = 'M' + n2(pts[0].x) + ' ' + n2(pts[0].y);
@@ -17,13 +17,13 @@
         const out = [`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`];
         layers.forEach(l => {
           if (l.kind === 'group' || (only ? l !== only : !effVisible(l))) return;
-          const css = l.blend && l.blend !== 'source-over' ? ` style="mix-blend-mode:${l.blend}"` : '', open = `<g id="${xml(l.id)}"${effOpacity(l) < 1 ? ` opacity="${n2(effOpacity(l))}"` : ''}${css}><title>${xml(l.name)}</title>`;
+          const css = l.blend && l.blend !== 'source-over' ? ` style="mix-blend-mode:${xml(l.blend)}"` : '', open = `<g id="${xml(l.id)}"${effOpacity(l) < 1 ? ` opacity="${n2(effOpacity(l))}"` : ''}${css}><title>${xml(l.name)}</title>`;
           if (l.kind === 'adjust') return;
           if (l.kind === 'vector' && !l.mask && !l.clip && !fxActive(l)) {
             out.push(open);
             l.shapes.forEach(s => {
-              const stroke = s.strokeOn !== false ? ` stroke="${s.stroke || '#000'}" stroke-width="${n2(s.width || 2)}" stroke-linecap="round" stroke-linejoin="round"${s.dash ? ` stroke-dasharray="${dashOf(s).map(n2).join(' ')}"` : ''}` : '';
-              out.push(`<path d="${svgPathData(s)}" fill="${s.fill && s.fill !== 'transparent' ? s.fill : 'none'}"${stroke}${s.opacity != null && s.opacity < 1 ? ` opacity="${n2(s.opacity)}"` : ''}/>`);
+              const stroke = s.strokeOn !== false ? ` stroke="${xml(s.stroke || '#000')}" stroke-width="${n2(s.width || 2)}" stroke-linecap="round" stroke-linejoin="round"${s.dash ? ` stroke-dasharray="${dashOf(s).map(n2).join(' ')}"` : ''}` : '';
+              out.push(`<path d="${svgPathData(s)}" fill="${s.fill && s.fill !== 'transparent' ? xml(s.fill) : 'none'}"${stroke}${s.opacity != null && s.opacity < 1 ? ` opacity="${n2(s.opacity)}"` : ''}/>`);
             });
             out.push('</g>');
           } else if (layerBounds(l)) {

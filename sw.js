@@ -4,7 +4,7 @@
 // of offline support. CACHE_NAME changes whenever any of those files change,
 // which is what makes browsers drop the old copy (see 'activate' below).
 /* build:begin */
-const CACHE_NAME = 'modelsmith-v1.11-bb875f66f8';
+const CACHE_NAME = 'modelsmith-v1.11-cfb5ada40c';
 const APP_SHELL = [
   './index.html',
   './manifest.json',
@@ -61,10 +61,11 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
 });
 
+// Other apps on the same web address have caches of their own: leave those alone.
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith('modelsmith-') && k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();

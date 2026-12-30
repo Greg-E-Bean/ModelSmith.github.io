@@ -6870,6 +6870,21 @@
         reader.readAsDataURL(file);
       }
 
+      // Every importer ends here. Triangles with a missing or impossible corner are
+      // dropped whole, so one bad number in a file can't scramble or hide the rest.
+      function geometryFromTriangles(positions, none) {
+        const good = [], ok = (v) => Math.abs(v) < 1e7;      // false for NaN too
+        for (let i = 0; i + 8 < positions.length; i += 9) {
+          let fine = true; for (let k = 0; k < 9; k++) if (!ok(positions[i + k])) { fine = false; break; }
+          if (fine) for (let k = 0; k < 9; k++) good.push(positions[i + k]);
+        }
+        if (!good.length) throw new Error(none);
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(good, 3));
+        g.computeVertexNormals();
+        return g;
+      }
+
       function parseSTL(buffer) {
         const dv = new DataView(buffer);
         // Detect ASCII: binary STL has 80-byte header + uint32 tri count; check for "solid" + plausibility
@@ -6886,18 +6901,16 @@
           const txt = new TextDecoder().decode(new Uint8Array(buffer));
           const re = /vertex\s+([\-\d.eE+]+)\s+([\-\d.eE+]+)\s+([\-\d.eE+]+)/g;
           let m; while ((m = re.exec(txt)) !== null) positions.push(+m[1], +m[2], +m[3]);
-        } else {
+        }
+        // Some programs start a binary file with "solid" as well.
+        if (!positions.length) {
           // Clamp the declared triangle count to what the file can actually hold —
           // a corrupt/hostile header would otherwise read past the buffer.
           if (buffer.byteLength < 84) throw new Error('STL file is truncated');
           const n = Math.min(dv.getUint32(80, true), Math.floor((buffer.byteLength - 84) / 50)); let off = 84;
           for (let i=0;i<n;i++){ off += 12; for (let j=0;j<3;j++){ positions.push(dv.getFloat32(off,true), dv.getFloat32(off+4,true), dv.getFloat32(off+8,true)); off += 12; } off += 2; }
         }
-        if (!positions.length) throw new Error('No triangles found in this STL');
-        const g = new THREE.BufferGeometry();
-        g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-        g.computeVertexNormals();
-        return g;
+        return geometryFromTriangles(positions, 'No triangles found in this STL');
       }
 
       function parseOBJ(text) {
@@ -6908,14 +6921,10 @@
           if (p[0] === 'v') v.push([+p[1], +p[2], +p[3]]);
           else if (p[0] === 'f') {
             const idx = p.slice(1).map(tok => { let i = parseInt(tok.split('/')[0],10); if (i<0) i = v.length + i + 1; return i-1; });
-            for (let i=1;i<idx.length-1;i++){ [idx[0], idx[i], idx[i+1]].forEach(k => { const vert = v[k]; if (vert) positions.push(vert[0], vert[1], vert[2]); }); }
+            for (let i=1;i<idx.length-1;i++){ const t = [v[idx[0]], v[idx[i]], v[idx[i+1]]]; if (t[0] && t[1] && t[2]) t.forEach(q => positions.push(q[0], q[1], q[2])); }
           }
         }
-        if (!positions.length) throw new Error('No faces found in this OBJ');
-        const g = new THREE.BufferGeometry();
-        g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-        g.computeVertexNormals();
-        return g;
+        return geometryFromTriangles(positions, 'No faces found in this OBJ');
       }
 
       // Minimal ZIP reader supporting stored (0) and deflated (8) entries, using
@@ -6925,8 +6934,8 @@
       // it, the placeholder 0xFFFFFFFF values were being read as real offsets,
       // walking the reader off the end of the buffer ("offset is outside the
       // bounds of the data view").
-      function unzipStore(buffer) {
-        const dv = new DataView(buffer); const files = {}; const u8 = new Uint8Array(buffer);
+      async function unzipStore(buffer) {
+        const dv = new DataView(buffer); const files = Object.create(null); const u8 = new Uint8Array(buffer);
         // Find End Of Central Directory
         let eocd = -1;
         for (let i = buffer.byteLength - 22; i >= 0; i--) { if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; } }
@@ -6994,30 +7003,30 @@
           decoded.push({ name, method, comp });
           cdOff += 46 + nameLen + extraLen + commLen;
         }
-        // synchronously return stored; inflate deflated via a fallback
-        return new Promise(async (resolve) => {
-          for (const e of decoded) {
-            if (e.method === 0) files[e.name] = e.comp.slice();
-            else files[e.name] = await inflateRaw(e.comp);
-          }
-          resolve(files);
-        });
+        // Only the model parts are needed, not the thumbnails and slicer settings.
+        let room = 512 * 1024 * 1024;      // for the whole file, unpacked
+        for (const e of decoded) {
+          if (!/\.(model|rels)$/i.test(e.name)) continue;
+          files[e.name] = e.method === 0 ? e.comp.slice() : await inflateRaw(e.comp, room);
+          room -= files[e.name].length;
+          if (room < 0) throw new Error('3MF is too large to unpack safely');
+        }
+        return files;
       }
 
-      async function inflateRaw(bytes) {
+      async function inflateRaw(bytes, room) {
         if (typeof DecompressionStream !== 'undefined') {
           const ds = new DecompressionStream('deflate-raw');
           const stream = new Blob([bytes]).stream().pipeThrough(ds);
           // Read in chunks and stop at a cap, so a tiny "zip bomb" 3MF can't
           // inflate into gigabytes and take the tab down.
-          const MAX_INFLATED = 512 * 1024 * 1024;
           const reader = stream.getReader();
           const chunks = []; let total = 0;
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
             total += value.length;
-            if (total > MAX_INFLATED) { reader.cancel(); throw new Error('3MF is too large to unpack safely'); }
+            if (total > room) { reader.cancel().catch(() => {}); throw new Error('3MF is too large to unpack safely'); }
             chunks.push(value);
           }
           const out = new Uint8Array(total); let o = 0;
@@ -7059,11 +7068,12 @@
         }
         if (!rootPath) rootPath = modelParts.find(p => /3dmodel\.model$/i.test(p)) || modelParts[0];
 
-        // Parse every .model part and index every <object> by id, regardless
-        // of which file it came from — ids are unique across the whole
-        // package, which is exactly what lets a root file reference a mesh
-        // that physically lives in a different part.
-        const objectsById = new Map();
+        // Parse every .model part and index every <object> by file and id. Two
+        // files may use the same id, so a reference says which file it means;
+        // without that, look in its own file, then anywhere.
+        const objectsById = new Map(), anywhere = new Map();
+        const keep = (path, id, obj) => { obj.path = path; objectsById.set(path + '#' + id, obj); if (!anywhere.has(id)) anywhere.set(id, obj); };
+        const pathOf = (el) => { const p = el.getAttribute('p:path') || [...el.attributes].filter(a => a.localName === 'path').map(a => a.value)[0]; return p ? p.replace(/^\//, '') : null; };
         const parsedDocs = {};
         for (const path of modelParts) {
           const xml = new TextDecoder().decode(files[path]);
@@ -7078,15 +7088,15 @@
               const trisEl = meshEl.getElementsByTagName('triangles')[0];
               const verts = vertsEl ? [...vertsEl.getElementsByTagName('vertex')].map(v => [+v.getAttribute('x'), +v.getAttribute('y'), +v.getAttribute('z')]) : [];
               const tris = trisEl ? [...trisEl.getElementsByTagName('triangle')].map(t => [+t.getAttribute('v1'), +t.getAttribute('v2'), +t.getAttribute('v3')]) : [];
-              objectsById.set(id, { verts, tris });
+              keep(path, id, { verts, tris });
             } else {
               const compsEl = objEl.getElementsByTagName('components')[0];
               if (compsEl) {
                 const comps = [...compsEl.getElementsByTagName('component')].map(c => ({
-                  objectid: c.getAttribute('objectid'),
+                  objectid: c.getAttribute('objectid'), path: pathOf(c),
                   transform: c.getAttribute('transform') || null
                 }));
-                objectsById.set(id, { components: comps });
+                keep(path, id, { components: comps });
               }
             }
           }
@@ -7110,37 +7120,43 @@
 
         // Resolves an object id into flat {verts, tris, matrix} leaves,
         // recursing through <components> and composing their transforms.
-        function resolveObject(id, parentMatrix, seen) {
-          if (seen.has(id)) return []; // guard against a cyclic component reference
-          seen = new Set(seen); seen.add(id);
-          const obj = objectsById.get(id);
-          if (!obj) return [];
+        // Parts can repeat parts that repeat parts, so a tiny file could ask for
+        // billions of triangles. Stop well before that hangs the page.
+        let steps = 0, triangles = 0;
+        function resolveObject(id, path, parentMatrix, seen) {
+          const obj = objectsById.get(path + '#' + id) || anywhere.get(id);
+          if (!obj || seen.has(obj)) return []; // missing, or a part that contains itself
+          seen = new Set(seen); seen.add(obj);
+          triangles += obj.tris ? obj.tris.length : 0;
+          if (++steps > 100000 || triangles > 8e6) throw new Error('3MF is too complex to open safely');
           if (obj.verts) return [{ verts: obj.verts, tris: obj.tris, matrix: parentMatrix }];
           const out = [];
           (obj.components || []).forEach(c => {
             const local = parseTransform(c.transform) || new THREE.Matrix4();
-            out.push(...resolveObject(c.objectid, parentMatrix.clone().multiply(local), seen));
+            for (const leaf of resolveObject(c.objectid, c.path || obj.path, parentMatrix.clone().multiply(local), seen)) out.push(leaf);
           });
           return out;
         }
 
         const rootDoc = parsedDocs[rootPath];
         const items = [...rootDoc.getElementsByTagName('item')].map(it => ({
-          objectid: it.getAttribute('objectid'),
+          objectid: it.getAttribute('objectid'), path: pathOf(it) || rootPath,
           transform: it.getAttribute('transform') || null
         }));
         if (!items.length) throw new Error('No build items found in the 3MF');
 
+        // Sizes are in the file's own unit; this app works in millimetres.
+        const mm = { micron: 0.001, centimeter: 10, inch: 25.4, foot: 304.8, meter: 1000 }[(rootDoc.documentElement.getAttribute('unit') || '').toLowerCase()] || 1;
         const results = [];
         items.forEach((item, idx) => {
-          const baseMatrix = parseTransform(item.transform) || new THREE.Matrix4();
-          const leaves = resolveObject(item.objectid, baseMatrix, new Set());
+          const baseMatrix = new THREE.Matrix4().makeScale(mm, mm, mm).multiply(parseTransform(item.transform) || new THREE.Matrix4());
+          const leaves = resolveObject(item.objectid, item.path, baseMatrix, new Set());
           const positions = [];
           leaves.forEach(leaf => {
             leaf.tris.forEach(([a,b,c]) => {
+              if (!leaf.verts[a] || !leaf.verts[b] || !leaf.verts[c]) return;
               [a,b,c].forEach(vi => {
                 const v = leaf.verts[vi];
-                if (!v) return;
                 const p = new THREE.Vector3(v[0], v[1], v[2]).applyMatrix4(leaf.matrix);
                 positions.push(p.x, p.y, p.z);
               });
@@ -7166,9 +7182,7 @@
             if (!parts.length) throw new Error('No printable geometry found in this 3MF');
             const base = name.replace(/\.3mf$/i, '');
             const geoms = parts.map(part => {
-              const g = new THREE.BufferGeometry();
-              g.setAttribute('position', new THREE.Float32BufferAttribute(part.positions, 3));
-              g.computeVertexNormals();
+              const g = geometryFromTriangles(part.positions, 'No printable geometry found in this 3MF');
               return { geometry: g, name: `${base}_${part.name}` };
             });
             if (geoms.length > 1) addImportedGeometryParts(geoms, name);

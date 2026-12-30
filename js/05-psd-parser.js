@@ -130,6 +130,8 @@
       const width = u32();
       const depth = u16();                  // bits per channel
       const mode = u16();                   // 3 = RGB
+      if (version !== 1) throw new Error('Large-document (PSB) files are not supported');
+      if (mode !== 3) throw new Error('Only RGB files can be opened as layers');
       if (depth !== 8) throw new Error('Only 8-bit PSD files are supported (' + depth + '-bit given)');
 
       // ── Colour mode data ──
@@ -203,9 +205,11 @@
       // ── Channel image data per layer ──
       const BLEND = { 'norm':'source-over','mul ':'multiply','scrn':'screen','over':'overlay','dark':'darken','lite':'lighten','hLit':'hard-light','sLit':'soft-light','diff':'difference','smud':'exclusion','hue ':'hue','sat ':'saturation','colr':'color','lum ':'luminosity','mul':'multiply' };
 
+      let room = 400e6;           // pixels, over all the layers
       layers.forEach(layer => {
         const lw = layer.width, lh = layer.height;
-        if (lw <= 0 || lh <= 0) { layer.canvas = null; return; }
+        // Empty layers and folder markers still have a little data to step over.
+        if (lw <= 0 || lh <= 0) { layer.chInfo.forEach(ci => { o += ci.len; }); return; }
         // Sanity limit. A corrupt or hostile PSD can declare enormous layer bounds;
         // without this the parser would try to allocate gigabytes per channel and
         // take the tab down. Real clinical artwork is nowhere near this size, so
@@ -214,9 +218,13 @@
         if (lw > MAXDIM || lh > MAXDIM || lw * lh > MAXPX) {
           throw new Error('PSD layer "' + (layer.name || '?') + '" declares an unreasonable size (' + lw + '×' + lh + ') — the file looks corrupt.');
         }
+        room -= lw * lh; if (room < 0) throw new Error('This PSD has too many large layers to open safely');
         // per-channel decoded arrays keyed by channel id (0=R,1=G,2=B,-1=A)
         const chData = {};
         layer.chInfo.forEach(ci => {
+          // Masks (-2, -3) have a size of their own, so only colours and see-through are read.
+          const next = o + ci.len;
+          if (ci.id < -1 || ci.id > 2 || ci.len < 2) { o = next; return; }
           const comp = u16();               // 0 raw, 1 RLE
           const nBytes = lw * lh;
           const out = new Uint8Array(nBytes);
@@ -226,7 +234,6 @@
             // RLE: row byte-counts first (one u16 per row), then packbits data
             const counts = [];
             for (let r=0;r<lh;r++) counts.push(u16());
-            let p = 0;
             for (let r=0;r<lh;r++){
               let n = counts[r]; let filled = 0; const rowStart = r*lw;
               while (n > 0){
@@ -240,6 +247,7 @@
             }
           } else { throw new Error('Unsupported channel compression ' + comp); }
           chData[ci.id] = out;
+          o = next;
         });
         // assemble RGBA
         const cv = { width: lw, height: lh, data: new Uint8ClampedArray(lw*lh*4) };
