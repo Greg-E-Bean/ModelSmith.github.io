@@ -4,7 +4,7 @@
 // of offline support. CACHE_NAME changes whenever any of those files change,
 // which is what makes browsers drop the old copy (see 'activate' below).
 /* build:begin */
-const CACHE_NAME = 'modelsmith-v1.11-ba3728f33e';
+const CACHE_NAME = 'modelsmith-v1.11-bb875f66f8';
 const APP_SHELL = [
   './index.html',
   './manifest.json',

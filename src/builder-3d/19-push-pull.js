@@ -318,7 +318,7 @@
           const div = document.createElement('div');
           div.className = `layer-item ${selected.includes(sk) ? 'active' : ''}`;
           div.innerHTML = `
-            <span class="layer-name">${layerIcon}${sk.name || 'Sketch'}</span>
+            <span class="layer-name">${layerIcon}</span>
             <div class="layer-actions">
               <span class="layer-action edit-btn" title="Edit sketch">${editIcon}</span>
               <span class="layer-action vis-toggle" title="Toggle visibility">${sk.visible ? eyeOn : eyeOff}</span>
@@ -326,6 +326,8 @@
             </div>
           `;
           
+          // Names can come from a file, so they only ever go in as text.
+          div.querySelector('.layer-name').append(sk.name || 'Sketch');
           div.querySelector('.layer-name').onclick = () => {
             clearPushPullFaceHighlight();
             selectOnly(sk);

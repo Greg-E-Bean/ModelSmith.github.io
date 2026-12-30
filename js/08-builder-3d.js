@@ -9378,7 +9378,7 @@
           const div = document.createElement('div');
           div.className = `layer-item ${selected.includes(sk) ? 'active' : ''}`;
           div.innerHTML = `
-            <span class="layer-name">${layerIcon}${sk.name || 'Sketch'}</span>
+            <span class="layer-name">${layerIcon}</span>
             <div class="layer-actions">
               <span class="layer-action edit-btn" title="Edit sketch">${editIcon}</span>
               <span class="layer-action vis-toggle" title="Toggle visibility">${sk.visible ? eyeOn : eyeOff}</span>
@@ -9386,6 +9386,8 @@
             </div>
           `;
           
+          // Names can come from a file, so they only ever go in as text.
+          div.querySelector('.layer-name').append(sk.name || 'Sketch');
           div.querySelector('.layer-name').onclick = () => {
             clearPushPullFaceHighlight();
             selectOnly(sk);
@@ -12335,7 +12337,7 @@
           snapEnabled = !snapEnabled;
           const btn = e.currentTarget;
           btn.classList.toggle('active', snapEnabled);
-          btn.innerHTML = btn.innerHTML.replace(/Face snap: (on|off)/, 'Face snap: ' + (snapEnabled ? 'on' : 'off'));
+          setOnOff(btn, 'Face snap', snapEnabled);
           banner(snapEnabled ? "Face snapping on — drag a solid near another to snap flush." : "Face snapping off.");
         };
 
@@ -12343,7 +12345,7 @@
           centerSnapEnabled = !centerSnapEnabled;
           const btn = e.currentTarget;
           btn.classList.toggle('active', centerSnapEnabled);
-          btn.innerHTML = btn.innerHTML.replace(/Line-up snap: (on|off)/, 'Line-up snap: ' + (centerSnapEnabled ? 'on' : 'off'));
+          setOnOff(btn, 'Line-up snap', centerSnapEnabled);
           banner(centerSnapEnabled ? "Center/inline snapping on — drag a solid so its middle lines up with another." : "Center/inline snapping off.");
         };
 
@@ -12415,12 +12417,17 @@
 
         // Multi-select toggle — now lives in the Selection pane. When on, plain
         // clicks add/remove objects from the selection (handy on touch screens).
+        // Change the "Name: on" wording inside a button, leaving its icon alone.
+        function setOnOff(btn, label, on) {
+          const w = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT);
+          while (w.nextNode()) w.currentNode.data = w.currentNode.data.replace(new RegExp(label + ': (on|off)'), label + ': ' + (on ? 'on' : 'off'));
+        }
         function setMultiSelect(on) {
           multiSelectMode = on;
           const btn = document.getElementById('bld-multiselect-toggle');
           if (btn) {
             btn.classList.toggle('active', on);
-            btn.innerHTML = btn.innerHTML.replace(/Multi-select: (on|off)/, 'Multi-select: ' + (on ? 'on' : 'off'));
+            setOnOff(btn, 'Multi-select', on);
           }
           banner(on ? "Multi-select on — click objects to add or remove them." : "Multi-select off.");
         }

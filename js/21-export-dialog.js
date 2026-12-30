@@ -76,7 +76,7 @@
           setTimeout(() => {
             const res = document.getElementById('pc-results');
             const here = document.getElementById('me-results');
-            if (res && here) here.innerHTML = res.innerHTML;
+            if (res && here) here.replaceChildren(...[...res.childNodes].map(n => n.cloneNode(true)));
           }, 350);
         });
         on('me-repair', () => {
