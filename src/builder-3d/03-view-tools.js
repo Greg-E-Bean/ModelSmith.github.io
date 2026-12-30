@@ -223,7 +223,7 @@
           row('Volume', `${volCm3.toFixed(2)} cm³`) +
           row('Surface area', `${(r.area / 100).toFixed(1)} cm²`) +
           row('Triangles', r.tris.toLocaleString()) +
-          row('Watertight', r.open ? `No — ${r.open} open edge${r.open > 1 ? 's' : ''} (try Repair mesh)` : 'Yes', r.open ? 'warn' : 'ok') +
+          row('Watertight', r.open ? `No — ${r.open} open edge${r.open > 1 ? 's' : ''} (try Fix model)` : 'Yes', r.open ? 'warn' : 'ok') +
           '<div class="mi-sep"></div>' +
           row('Solid weight', `${(volCm3 * dens).toFixed(1)} g`) +
           row('Estimated print', `${grams.toFixed(1)} g · ${metres.toFixed(2)} m`, 'hi');

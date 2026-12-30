@@ -1,8 +1,8 @@
 
     // ── Tooltips ──────────────────────────────────────────────────────────────
-    // Native title tooltips are slow, small and unstyled. This shows the same
-    // text in the app's own style after a short hover (mouse and pen only —
-    // touch keeps its long-press behaviour).
+    // The browser's own tooltips open outside the app, so every title is turned
+    // into a data-tip, shown here in the app's style after a short hover (mouse
+    // and pen only). data-k names the shortcut to show beside it.
     (function () {
       let tip = null, timer = null, target = null;
       function hide() { clearTimeout(timer); timer = null; if (tip) tip.classList.remove('show'); target = null; }
@@ -15,25 +15,30 @@
         x = Math.max(6, Math.min(innerWidth - tw - 6, x));
         tip.style.left = Math.round(x) + 'px'; tip.style.top = Math.round(y) + 'px';
       }
+      function adopt(el) {
+        const t = el.getAttribute('title'); if (t === null) return;
+        el.removeAttribute('title');
+        if (!t) return;
+        el.setAttribute('data-tip', t);
+        if (!el.hasAttribute('aria-label') && !el.textContent.trim()) el.setAttribute('aria-label', t);
+      }
+      const sweep = (n) => { if (n.nodeType !== 1) return; if (n.hasAttribute('title')) adopt(n); n.querySelectorAll('[title]').forEach(adopt); };
+      new MutationObserver(list => list.forEach(m => m.type === 'attributes' ? adopt(m.target) : m.addedNodes.forEach(sweep)))
+        .observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['title'] });
+      sweep(document.body);
       document.addEventListener('pointerover', (e) => {
         if (e.pointerType === 'touch') return;
-        const el = e.target.closest && e.target.closest('[title],[data-tip]');
+        const el = e.target.closest && e.target.closest('[data-tip]');
         if (!el || el === target) return;
-        if (el.hasAttribute('title')) {
-          const t = el.getAttribute('title');
-          if (!t) return;
-          el.setAttribute('data-tip', t); el.removeAttribute('title');
-          if (!el.hasAttribute('aria-label') && !el.textContent.trim()) el.setAttribute('aria-label', t);
-        }
         hide(); target = el;
         timer = setTimeout(() => {
           if (!target || !document.body.contains(target)) return;
           if (!tip) { tip = document.createElement('div'); tip.className = 'ms-tip'; document.body.appendChild(tip); }
           const txt = target.getAttribute('data-tip') || '';
-          const m = txt.match(/^(.*?)\s*\(([^()]{1,14})\)\s*$/);   // "Brush (B)" -> label + key
+          const key = target.dataset.k && Keys.label(Keys.scopeNow(), target.dataset.k);
           tip.innerHTML = '';
-          const span = document.createElement('span'); span.textContent = m ? m[1] : txt; tip.appendChild(span);
-          if (m) { const k = document.createElement('kbd'); k.textContent = m[2]; tip.appendChild(k); }
+          const span = document.createElement('span'); span.textContent = txt; tip.appendChild(span);
+          if (key) { const k = document.createElement('kbd'); k.textContent = key; tip.appendChild(k); }
           place(target); tip.classList.add('show');
         }, 420);
       }, true);

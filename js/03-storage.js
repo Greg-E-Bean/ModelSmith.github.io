@@ -48,6 +48,8 @@
         get:  (k)    => tx(STORE, 'readonly',  s => s.get(k)),
         set:  (k, v) => tx(STORE, 'readwrite', s => s.put(v, k)),
         del:  (k)    => tx(STORE, 'readwrite', s => s.delete(k)),
+        // Every value whose key starts with `prefix`.
+        all:  (prefix) => tx(STORE, 'readonly', s => s.getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'))),
 
         // ── Named save states ────────────────────────────────────────────────
         // Undo history answers "what did I just do"; these answer "what did we

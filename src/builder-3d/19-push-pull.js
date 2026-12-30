@@ -304,7 +304,7 @@
         const sketches = objects.filter(o => o.userData.isSketch);
         
         if (sketches.length === 0) {
-          list.innerHTML = `<div class="empty-note">No sketches baked yet.</div>`;
+          list.innerHTML = `<div class="empty-note">Nothing drawn yet.</div>`;
           return;
         }
 
@@ -359,7 +359,7 @@
         const divisions = Math.max(10, Math.round(size / 10));
         scene.remove(grid);
         grid.geometry.dispose(); grid.material.dispose();
-        grid = new THREE.GridHelper(size, divisions, 0xc2895f, 0x262b34);
+        grid = new THREE.GridHelper(size, divisions, 0x7d5a44, 0x3d3530);
         grid.rotation.x = Math.PI / 2;
         grid.material.opacity = 0.5; grid.material.transparent = true;
         scene.add(grid);

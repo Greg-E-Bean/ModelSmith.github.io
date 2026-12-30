@@ -28,8 +28,6 @@
         };
         placeGrip();
         window.addEventListener('resize', placeGrip);
-        const flip = document.getElementById('side-flip');
-        if (flip) flip.addEventListener('click', () => setTimeout(placeGrip, 260));
 
         const stored = widths()[bar.id];
         if (stored) bar.style.width = stored + 'px';

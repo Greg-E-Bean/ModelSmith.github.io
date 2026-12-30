@@ -120,7 +120,7 @@
           mesh.castShadow = false; mesh.receiveShadow = true;
           scene.add(mesh); objects.push(mesh);
           selected.forEach(o => setEmissive(o, 0x000000));
-          selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+          selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
           saveHistory(); updateStatus(); updateFloatingHUD();
           banner(`Artwork placed as a ${w.toFixed(0)}×${h.toFixed(0)} mm image.`);
         };
@@ -137,6 +137,7 @@
         list: () => historyTimeline,
         index: () => historyIndex,
         jump: (i) => jumpToHistory(i),
+        state: () => window.ms3D ? ms3D.state() : {},
         limit: HISTORY_LIMIT
       }]);
 

@@ -7,7 +7,7 @@
         if (_sizeBox) return;
         const g = new THREE.BufferGeometry();
         g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(24 * 3), 3));
-        _sizeBox = new THREE.LineSegments(g, new THREE.LineDashedMaterial({ color: 0x2dd4a0, dashSize: 1.6, gapSize: 1.2, transparent: true, opacity: 0.75, depthTest: false }));
+        _sizeBox = new THREE.LineSegments(g, new THREE.LineDashedMaterial({ color: 0xe3e5e7, dashSize: 1.6, gapSize: 1.2, transparent: true, opacity: 0.75, depthTest: false }));
         _sizeBox.renderOrder = 998; _sizeBox.raycast = () => {}; _sizeBox.userData.isHelper = true;
         _sizeBox.frustumCulled = false;
         scene.add(_sizeBox);
@@ -69,6 +69,7 @@
         scene.updateMatrixWorld();
         syncEdges(now);
         syncSizeBox();
+        syncFaults();
         syncViewCube();
         syncEmptyState();
         if (section.on) syncSection();
@@ -156,7 +157,7 @@
       }
 
       function makeGeometryCSGReady(geometry) {
-        let cleanGeo = geometry.toNonIndexed();
+        const cleanGeo = geometry.index ? geometry.toNonIndexed() : geometry.clone();
         for (let attr in cleanGeo.attributes) {
           if (attr !== 'position' && attr !== 'normal' && attr !== 'color' && attr !== 'uv') {
             cleanGeo.deleteAttribute(attr);

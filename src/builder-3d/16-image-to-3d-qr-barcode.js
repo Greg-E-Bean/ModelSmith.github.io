@@ -312,7 +312,7 @@
           res:       parseInt(el('img3d-res') ? el('img3d-res').value : 160, 10) || 160,
           smooth:    parseInt(el('img3d-rsmooth') ? el('img3d-rsmooth').value : 1, 10) || 0,
           flatten:   parseInt(el('img3d-flatten') ? el('img3d-flatten').value : 0, 10) || 0,
-          invert:    el('img3d-invert') ? el('img3d-invert').checked : false
+          invert:    !el('img3d-invert').checked      // the box reads "Light areas are highest"
         };
         banner('Reading image…');
         const reader = new FileReader();
@@ -327,6 +327,7 @@
               mesh.userData.name = (file.name || 'Relief').replace(/\.[^.]+$/, '');
               recenterMeshTransform(mesh);
               mesh.castShadow = true; mesh.receiveShadow = true;
+              mesh.position.add(freeSpotOnPlate(new THREE.Box3().setFromObject(mesh)));
               scene.add(mesh); objects.push(mesh);
               selected = [mesh];
               refreshSelectionVisual(); attachGizmoToSelection();
@@ -409,9 +410,10 @@
         mesh.position.z = 0.01;
         mesh.castShadow = true; mesh.receiveShadow = true;
         mesh.userData.name = 'QR code';
+        mesh.position.add(freeSpotOnPlate(new THREE.Box3().setFromObject(mesh)));
         scene.add(mesh); objects.push(mesh);
         selected.forEach(o => setEmissive(o, 0x000000));
-        selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+        selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
         saveHistory(); updateStatus(); updateFloatingHUD();
         banner(`Built ${moduleCount} dark modules as exact squares — no smoothing, so it scans.`);
         return mesh;
@@ -469,9 +471,10 @@
         mesh.position.z = 0.01;
         mesh.castShadow = true; mesh.receiveShadow = true;
         mesh.userData.name = 'Barcode';
+        mesh.position.add(freeSpotOnPlate(new THREE.Box3().setFromObject(mesh)));
         scene.add(mesh); objects.push(mesh);
         selected.forEach(o => setEmissive(o, 0x000000));
-        selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+        selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
         saveHistory(); updateStatus(); updateFloatingHUD();
         banner(`Built ${barCount} bars as exact rectangles \u2014 no smoothing, so it scans.`);
         return mesh;
@@ -546,9 +549,10 @@
               const h2 = (mesh.geometry.boundingBox.max.z - mesh.geometry.boundingBox.min.z) / 2;
               mesh.position.z = h2 + 0.01;
               mesh.castShadow = true; mesh.receiveShadow = true;
+              mesh.position.add(freeSpotOnPlate(new THREE.Box3().setFromObject(mesh)));
               scene.add(mesh); objects.push(mesh);
               selected.forEach(o => setEmissive(o, 0x000000));
-              selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+              selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
               saveHistory(); updateStatus(); updateFloatingHUD();
               banner(`Converted image to a smooth 3D solid (${outers.length} shape${outers.length>1?'s':''}, ${holes.length} hole${holes.length!==1?'s':''}).`);
             } catch (err) {

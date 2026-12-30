@@ -1,14 +1,6 @@
       // ═══════════════════════════════════════════════════════════════════════════
       //   3D TEXT — type a string, pick a font, get an extruded solid.
       // ═══════════════════════════════════════════════════════════════════════════
-      const FONT_URLS = {
-        helvetiker:      'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/helvetiker_regular.typeface.json',
-        helvetiker_bold: 'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/helvetiker_bold.typeface.json',
-        optimer:         'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/optimer_regular.typeface.json',
-        optimer_bold:    'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/optimer_bold.typeface.json',
-        gentilis:        'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/gentilis_regular.typeface.json',
-        gentilis_bold:   'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/gentilis_bold.typeface.json'
-      };
       const fontCache = {};
       const uploadedFonts = {};   // key → parsed THREE font from an uploaded TTF/OTF
       function loadFont3D(key) {
@@ -22,10 +14,7 @@
             fontCache[key] = f;
             return resolve(f);
           }
-          // Anything else may still be a CDN font from an older session.
-          if (!THREE.FontLoader || !FONT_URLS[key]) return reject(new Error('Unknown font'));
-          new THREE.FontLoader().load(FONT_URLS[key], font => { fontCache[key] = font; resolve(font); },
-            undefined, () => reject(new Error('Could not download that font')));
+          reject(new Error('Unknown font'));
         });
       }
 

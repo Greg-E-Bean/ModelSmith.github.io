@@ -43,7 +43,7 @@
           layers = [bg, l1]; activeId = l1.id;
           baseline();
         }
-        fitZoom(); renderLayerList(); composite(); syncHud(); syncFontList();
+        fitZoom(); renderLayerList(); composite(); syncHud(); setCursor(); syncFontList();
       }
 
       // boot

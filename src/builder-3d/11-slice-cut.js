@@ -111,6 +111,24 @@
           : "Slice disarmed.");
       }
 
+      // Cut a closed solid. Returns { crossed, pieces } or null if it isn't one.
+      function sliceSolid(mesh, point, normal) {
+        const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+        const cut = window.CSGEngine.fromMesh(mesh).split(normal, point, mat && mat.color);
+        if (!cut) return null;
+        const painted = !!mesh.geometry.attributes.color, sides = [];
+        if (sliceState.keep !== 'negative') sides.push(cut.front);
+        if (sliceState.keep !== 'positive') sides.push(cut.back);
+        const pieces = sides.filter(s => s.triangleCount).map(s => {
+          const g = window.CSGEngine.toGeometry(s);
+          if (!painted) { if (mat.vertexColors) g.attributes.color.array.fill(1); else g.deleteAttribute('color'); }
+          const m = new THREE.Mesh(g, mat.clone());
+          recenterMeshTransform(m);
+          return m;
+        });
+        return { crossed: !!(cut.front.triangleCount && cut.back.triangleCount), pieces };
+      }
+
       // Split one triangle by a plane; append resulting tris to pos/neg arrays and
       // record the cut edge so we can cap the exposed cross-section afterwards.
       // Slice vertices carry both a position and a colour so paint survives the cut.

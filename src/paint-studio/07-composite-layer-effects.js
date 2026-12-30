@@ -344,42 +344,28 @@
       function drawLayerTo(c, l) {
         if (l.kind === 'group') return;           // folder entries don't draw
         if (!effVisible(l) || effOpacity(l) <= 0) return;
+        if (l.kind === 'adjust') { if (l.adj) drawAdjustment(c, l); return; }
+        const base = l.clip ? clipBase(l) : null;
+        if (base && !effVisible(base)) return;
+        // Effects apply to the masked result, so a mask trims the glow/shadow too.
+        let src = shownPixels(l, 'mask');
+        const lifted = l.id === activeId && !(maskEditing && l.id === maskEditLayerId) && (floatSel || xform);
+        if (lifted) {              // lifted pixels ride with their own layer until dropped
+          const { c: t, x } = fxCanvas('lift'); x.drawImage(src, 0, 0);
+          if (floatSel) x.drawImage(floatSel.canvas, Math.round(floatSel.x), Math.round(floatSel.y));
+          if (xform) stampTransform(x);
+          src = t;
+        }
+        if (fxActive(l)) src = renderLayerWithFX(l, src);
+        if (base) {
+          const { c: t, x } = fxCanvas('clip'); x.drawImage(src, 0, 0);
+          x.globalCompositeOperation = 'destination-in'; x.drawImage(shownPixels(base, 'clipbase'), 0, 0); x.globalCompositeOperation = 'source-over';
+          src = t;
+        }
         c.globalAlpha = effOpacity(l);
         c.globalCompositeOperation = l.blend || 'source-over';
-        if (l.mask) {
-          // Layer has a mask: it hides by LUMINANCE (black hides, white reveals),
-          // which is how mask painting reads. Canvas composites on alpha, so we
-          // convert the mask to a luminance→alpha ramp. That conversion is a full
-          // pixel pass, so we cache it on the layer and only rebuild when the mask
-          // actually changes (tracked by _maskRev).
-          if (l._maskAlphaCanvas == null || l._maskAlphaRev !== l._maskRev) {
-            const ma = l._maskAlphaCanvas || (l._maskAlphaCanvas = document.createElement('canvas'));
-            ma.width = W; ma.height = H;
-            const max = ma.getContext('2d', { willReadFrequently: true });
-            max.clearRect(0,0,W,H); max.drawImage(l.mask, 0, 0);
-            const mimg = max.getImageData(0,0,W,H); const md = mimg.data;
-            for (let i=0;i<md.length;i+=4){
-              const lum = 0.2126*md[i] + 0.7152*md[i+1] + 0.0722*md[i+2];
-              md[i]=md[i+1]=md[i+2]=255; md[i+3]=lum*(md[i+3]/255);
-            }
-            max.putImageData(mimg,0,0);
-            l._maskAlphaRev = l._maskRev;
-          }
-          const sc = _maskScratch || (_maskScratch = document.createElement('canvas'));
-          sc.width = W; sc.height = H;
-          const sx = sc.getContext('2d');
-          sx.setTransform(1,0,0,1,0,0); sx.globalAlpha = 1; sx.globalCompositeOperation = 'source-over';
-          sx.clearRect(0,0,W,H);
-          sx.drawImage(l.canvas, 0, 0);
-          sx.globalCompositeOperation = 'destination-in';
-          sx.drawImage(l._maskAlphaCanvas, 0, 0);
-          // Effects apply to the masked result, so a mask trims the glow/shadow too.
-          c.drawImage(fxActive(l) ? renderLayerWithFX(l, sc) : sc, 0, 0);
-        } else {
-          c.drawImage(fxActive(l) ? renderLayerWithFX(l, l.canvas) : l.canvas, 0, 0);
-        }
-        // a lifted selection rides above its own layer until dropped
-        if (floatSel && l.id === activeId) c.drawImage(floatSel.canvas, Math.round(floatSel.x), Math.round(floatSel.y));
+        c.drawImage(src, 0, 0);
+        c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
       }
 
       // ── Stroke cache ───────────────────────────────────────────────────────
@@ -397,7 +383,7 @@
         let s = activeId + '|' + W + 'x' + H + '|';
         for (const l of layers) {
           s += l.id + ':' + l.kind + ':' + (l.visible ? 1 : 0) + ':' + l.opacity + ':' + (l.blend || '') + ':' +
-               (l.groupId || '') + ':' + (l.mask ? 'm' + (l._maskRev || 0) : '') + (fxActive(l) ? 'f' : '') +
+               (l.groupId || '') + ':' + (l.mask ? 'm' + (l.id === activeId ? '' : l._maskRev || 0) : '') + (fxActive(l) ? 'f' : '') + (l.clip ? 'c' : '') + (l.adj ? JSON.stringify(l.adj) : '') +
                (l.id === activeId ? '' : ':' + (l._rev || 0)) + ';';
         }
         return s;
@@ -413,7 +399,7 @@
           return cv;
         };
         const aboveList = layers.slice(idx + 1);
-        const aboveNormal = aboveList.every(l => !l.blend || l.blend === 'source-over');
+        const aboveNormal = aboveList.every(l => (!l.blend || l.blend === 'source-over') && !l.clip && l.kind !== 'adjust');
         return {
           sig: _scSig(), idx,
           below: idx > 0 ? flat(layers.slice(0, idx)) : null,
@@ -443,20 +429,8 @@
         }
         vctx.globalAlpha = 1; vctx.globalCompositeOperation = 'source-over';
         // overlays sit on top of the artwork and are never baked into a layer
-        if (!_inOverlay) {
-          _inOverlay = true;
-          drawAnts();
-          drawVectorHandles();
-          drawTransformOverlay();
-          drawLiveText();
-          drawPuppetOverlay();
-          drawBrushCursor();
-          _inOverlay = false;
-        }
+        drawOverlay();
       }
-      let _inOverlay = false;
-      let _maskScratch = null;   // reused scratch canvas for masked layer compositing
-      let _maskAlpha = null;     // reused luminance→alpha conversion of the mask
 
       // Marching-ants animation: only runs while a selection exists and the studio
       // is on screen, so it costs nothing the rest of the time.
@@ -468,7 +442,7 @@
         if (on && ts - _antsLast > 80) {
           _antsLast = ts;
           selAnts = (selAnts + 0.6) % 7;
-          composite();
+          drawOverlay();
         }
         requestAnimationFrame(antsTick);
       }
@@ -489,9 +463,16 @@
           }
           c.closePath();
         };
+        // A turned shape is drawn turned about its own middle.
+        const spin = s.rot && s.type !== 'path';
+        if (spin) { c.save(); c.translate(cx, cy); c.rotate(s.rot); c.translate(-cx, -cy); }
         switch (s.type) {
           case 'line': c.moveTo(x1, y1); c.lineTo(x2, y2); break;
-          case 'rect': c.rect(Math.min(x1,x2), Math.min(y1,y2), Math.abs(x2-x1), Math.abs(y2-y1)); break;
+          case 'rect': {
+            const x = Math.min(x1, x2), y = Math.min(y1, y2), r = Math.min(s.radius || 0, rx, ry);
+            if (r > 0) c.roundRect(x, y, rx * 2, ry * 2, r); else c.rect(x, y, rx * 2, ry * 2);
+            break;
+          }
           case 'ellipse': c.ellipse(cx, cy, rx, ry, 0, 0, Math.PI*2); break;
           case 'triangle': poly(3, -Math.PI/2); break;
           case 'hexagon':  poly(6, -Math.PI/2); break;
@@ -529,30 +510,39 @@
             break;
           }
           case 'path':
-            if (s.pts && s.pts.length > 1) {
-              c.moveTo(s.pts[0].x, s.pts[0].y);
-              for (let i = 1; i < s.pts.length; i++) c.lineTo(s.pts[i].x, s.pts[i].y);
-              if (s.closed) c.closePath();
-            }
+            contours(s).forEach(({ pts, closed }) => {
+              if (pts.length < 2) return;
+              c.moveTo(pts[0].x, pts[0].y);
+              for (let i = 1; i < pts.length + (closed ? 1 : 0); i++) {
+                const a = pts[i - 1], b = pts[i % pts.length];
+                if (a.ox == null && b.ix == null) c.lineTo(b.x, b.y);
+                else c.bezierCurveTo(a.ox ?? a.x, a.oy ?? a.y, b.ix ?? b.x, b.iy ?? b.y, b.x, b.y);
+              }
+              if (closed) c.closePath();
+            });
             break;
         }
+        if (spin) c.restore();
+      }
+      const dashOf = (s) => { const w = s.width || 2; return s.dash === 'dots' ? [0.01, w * 2.2] : s.dash ? [w * 3, w * 2.5] : []; };
+      function paintShape(c, s) {
+        c.save();
+        if (s.opacity != null) c.globalAlpha *= s.opacity;
+        c.lineCap = 'round'; c.lineJoin = 'round';
+        c.strokeStyle = s.stroke || '#000'; c.fillStyle = s.fill || 'transparent';
+        c.lineWidth = s.width || 2; c.setLineDash(dashOf(s));
+        c.beginPath();
+        shapePath(c, s);
+        if (s.fill && s.fill !== 'transparent') c.fill(s.rule || 'nonzero');
+        if (s.strokeOn !== false) c.stroke();
+        c.restore();
       }
 
       function renderVector(l) {
         const c = l.ctx;
         c.setTransform(1, 0, 0, 1, 0, 0);
         c.clearRect(0, 0, W, H);
-        l.shapes.forEach(s => {
-          c.save();
-          c.lineCap = 'round'; c.lineJoin = 'round';
-          c.strokeStyle = s.stroke || '#000'; c.fillStyle = s.fill || 'transparent';
-          c.lineWidth = s.width || 2;
-          c.beginPath();
-          shapePath(c, s);
-          if (s.fill && s.fill !== 'transparent') c.fill();
-          if (s.strokeOn !== false) c.stroke();
-          c.restore();
-        });
+        l.shapes.forEach(s => paintShape(c, s));
       }
 
       // ── Free transform ──────────────────────────────────────────────────────

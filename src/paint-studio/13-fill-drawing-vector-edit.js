@@ -74,85 +74,13 @@
         }
         return end;
       }
-      let penPts = [];
+
       let moveStart = null, moveSnapshot = null;
       let cloneSrc = null, cloneOffset = null;   // clone stamp source point + offset
       let cloneArmed = false;                    // next tap sets the source (touch-friendly)
       let gradStart = null;
-      let vSel = null;      // {shapeIndex, handleIndex} currently grabbed
+      let vSel = null;      // the shape and point being edited (see 09c-pen.js)
       let vHover = null;
-
-      // ── Vector editing ──────────────────────────────────────────────────────
-      // Every shape exposes a list of draggable handles. For rect/ellipse those are
-      // the two defining corners; for lines the endpoints; for pen paths every node.
-      // Every corner-box shape is defined by two opposite corners, so they all get
-      // the same pair of handles. Previously only line/rect/ellipse were listed, so
-      // stars, polygons, triangles, hexagons and arrows had NO handles at all and
-      // couldn't be edited or moved once drawn.
-      const BOX_SHAPES = /^(line|rect|ellipse|triangle|hexagon|polygon|star|arrow)$/;
-      function shapeHandles(s) {
-        if (BOX_SHAPES.test(s.type)) {
-          return [{ x: s.x1, y: s.y1 }, { x: s.x2, y: s.y2 }];
-        }
-        if (s.type === 'path') return s.pts.map(p => ({ x: p.x, y: p.y }));
-        return [];
-      }
-      function setHandle(s, i, x, y) {
-        if (BOX_SHAPES.test(s.type)) {
-          if (i === 0) { s.x1 = x; s.y1 = y; } else { s.x2 = x; s.y2 = y; }
-        } else if (s.type === 'path' && s.pts[i]) { s.pts[i].x = x; s.pts[i].y = y; }
-      }
-      // Find the handle nearest the pointer, within a zoom-aware grab radius.
-      function hitHandle(l, p) {
-        const r = 9 / zoom;
-        for (let si = l.shapes.length - 1; si >= 0; si--) {
-          const hs = shapeHandles(l.shapes[si]);
-          for (let hi = 0; hi < hs.length; hi++) {
-            if (Math.hypot(hs[hi].x - p.x, hs[hi].y - p.y) <= r) return { shapeIndex: si, handleIndex: hi };
-          }
-        }
-        return null;
-      }
-      // Whole-shape hit test (so you can drag a shape by its body).
-      function hitShape(l, p) {
-        for (let si = l.shapes.length - 1; si >= 0; si--) {
-          const s = l.shapes[si];
-          const hs = shapeHandles(s);
-          if (!hs.length) continue;
-          const xs = hs.map(h => h.x), ys = hs.map(h => h.y);
-          const pad = Math.max(6, (s.width || 2)) / 2 + 4 / zoom;
-          if (p.x >= Math.min(...xs) - pad && p.x <= Math.max(...xs) + pad &&
-              p.y >= Math.min(...ys) - pad && p.y <= Math.max(...ys) + pad) return si;
-        }
-        return -1;
-      }
-      // Draw the editing overlay on top of the composite.
-      function drawVectorHandles() {
-        const l = active();
-        if (!l || l.kind !== 'vector' || tool !== 'vedit') return;
-        vctx.save();
-        const r = 4.5 / zoom, lw = 1.4 / zoom;
-        l.shapes.forEach((s, si) => {
-          const hs = shapeHandles(s);
-          // outline the shape's extent faintly
-          if (hs.length > 1) {
-            const xs = hs.map(h => h.x), ys = hs.map(h => h.y);
-            vctx.strokeStyle = 'rgba(93,214,255,.45)'; vctx.lineWidth = lw;
-            vctx.setLineDash([4 / zoom, 4 / zoom]);
-            vctx.strokeRect(Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
-            vctx.setLineDash([]);
-          }
-          hs.forEach((h, hi) => {
-            const on = vSel && vSel.shapeIndex === si && vSel.handleIndex === hi;
-            const hov = vHover && vHover.shapeIndex === si && vHover.handleIndex === hi;
-            vctx.beginPath(); vctx.arc(h.x, h.y, r * (on || hov ? 1.35 : 1), 0, Math.PI * 2);
-            vctx.fillStyle = on ? '#ff7a1a' : '#5dd6ff';
-            vctx.fill();
-            vctx.lineWidth = lw; vctx.strokeStyle = '#0b0e12'; vctx.stroke();
-          });
-        });
-        vctx.restore();
-      }
 
       // Each tool remembers its own size. A 40px brush and a 2px pencil are both
       // reasonable defaults, and sharing one slider between them means constantly
@@ -163,7 +91,7 @@
         calligraphy:'paint', spray:'paint',
         eraser:'eraser',
         smudge:'retouch', blurbrush:'retouch', dodge:'retouch', burn:'retouch', clone:'retouch',
-        rect:'shape', ellipse:'shape', line:'shape', pen:'shape',
+        rect:'shape', ellipse:'shape', line:'shape', pen:'shape', objsel:'shape', vedit:'shape',
         polygon:'shape', star:'shape', arrow:'shape', triangle:'shape', hexagon:'shape'
       };
       const sizeFor = (t) => SIZE_GROUP[t] || 'paint';
@@ -174,6 +102,7 @@
         const s = $('ps-size'); if (!s) return;
         s.value = toolSize();
         const v = $('ps-size-val'); if (v) v.textContent = s.value;
+        const n = $('ps-size-label'); if (n) n.textContent = sizeFor(tool) === 'shape' ? 'Width' : 'Size';
       }
       function toolAlpha() { return ((parseInt($('ps-flow').value) || 100) / 100) * fg.a; }
       function toolColor() { return toHex(fg); }

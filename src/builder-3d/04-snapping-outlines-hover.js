@@ -14,9 +14,11 @@
       };
 
       let _emptyCard = null;
+      let _emptyClosed = false;       // closed with its ✕: stays away until the next start
       function syncEmptyState() {
         if (!_emptyCard) return;
-        const empty = !objects.length && currentMode !== 'sketching';
+        if (_emptyClosed && !msLayout.isOn('start')) _emptyClosed = false;   // so View can bring it back
+        const empty = !_emptyClosed && activeTool === 'select' && !objects.length && currentMode !== 'sketching';
         if (_emptyCard._shown !== empty) { _emptyCard._shown = empty; _emptyCard.classList.toggle('show', empty); }
       }
       function setupTools3D() {
@@ -25,12 +27,21 @@
         _emptyCard.className = 'ms-empty';
         _emptyCard.innerHTML = '<div class="me-card"><b>Start a model</b><span>Add a shape, bring in a scan, or sketch a profile.</span>' +
           '<div class="me-row"><button data-me="box">Cube</button><button data-me="cylinder">Cylinder</button><button data-me="sphere">Sphere</button></div>' +
-          '<div class="me-row"><button data-me="import">Import STL / OBJ…</button><button data-me="sketch" class="me-adv">Sketch</button></div>' +
-          '<div class="me-tip">Tip: press <kbd>Ctrl K</kbd> to search every command.</div></div>';
+          '<div class="me-row"><button data-me="import">Import STL / OBJ…</button><button data-me="sketch">Sketch</button><button data-me="more">More shapes…</button></div>' +
+          '<div class="me-tip">Tip: press <kbd>Ctrl K</kbd> to search every command.</div>' +
+          '<label class="hud-check me-never"><input type="checkbox">Don’t show this again</label>' +
+          '<button class="me-x" title="Close and start with a blank screen" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>';
         _emptyCard.addEventListener('pointerdown', e => e.stopPropagation());
-        _emptyCard.querySelectorAll('button').forEach(b => b.onclick = () => {
+        _emptyCard.querySelector('.me-x').onclick = () => { _emptyClosed = true; syncEmptyState(); };
+        _emptyCard.querySelector('.me-never input').onchange = (e) => {
+          e.target.checked = false;      // clean for when it is switched back on
+          msLayout.set('start', false);
+          banner('Blank screen from now on. View > “Start a model” card brings it back.');
+        };
+        _emptyCard.querySelectorAll('[data-me]').forEach(b => b.onclick = () => {
           const k = b.dataset.me;
           if (k === 'import') { const z = document.getElementById('bld-dropzone'); if (z) z.click(); }
+          else if (k === 'more') document.getElementById('tool-add').click();
           else if (k === 'sketch') { const t = document.getElementById('tool-sketch'); if (t) t.click(); }
           else { const pb = document.querySelector('.bld-prim[data-prim="' + k + '"]'); if (pb) pb.click(); }
         });
@@ -60,17 +71,6 @@
         wireModelInfo();
         const vp = document.getElementById('bld-viewport');
         vp.addEventListener('pointerdown', onLayFlatPointer, { capture: true });
-        window.addEventListener('keydown', e => {
-          if (e.key === 'Escape' && _layFlatArmed) { disarmLayFlat('Lay flat cancelled.'); return; }
-          const t = e.target;
-          if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-          const pa = document.getElementById('paint-app');
-          if (pa && pa.style.display !== 'none') return;
-          if (!window.Keys || currentMode === 'sketching') return;
-          const map = { viewFront: 'front', viewRight: 'right', viewTop: 'top', viewIso: 'iso' };
-          for (const id in map) if (Keys.is('model', id, e)) { e.preventDefault(); setStandardView(map[id]); return; }
-          if (Keys.is('model', 'sectionView', e)) { e.preventDefault(); openSectionPanel(); }
-        });
       }
 
       // Display settings dialog (View → Display…)
@@ -165,12 +165,24 @@
           const e2 = Math.max(b.lengthSq(), c.lengthSq(), b.distanceToSquared(c));
           b.cross(c);
           const L = b.length(); if (L < 1e-10) continue;
-          if (L / e2 < 2e-3) thin[t] = 1;
+          if (isNeedle(L, e2)) thin[t] = 1;
           b.divideScalar(L); tn[t * 3] = b.x; tn[t * 3 + 1] = b.y; tn[t * 3 + 2] = b.z; valid[t] = 1;
         }
         const out = [];
         const dotT = (p, q) => tn[p * 3] * tn[q * 3] + tn[p * 3 + 1] * tn[q * 3 + 1] + tn[p * 3 + 2] * tn[q * 3 + 2];
         const edges = new Map();
+        const near = new Map(), over = new Map();        // needles: who is next to them
+        if (thin.some(v => v)) {
+          const link = (t, o, len) => { if (thin[t]) { if (!near.has(t)) near.set(t, []); near.get(t).push([o, len]); } };
+          for (let t = 0; t < triN; t++) if (valid[t]) for (let e = 0; e < 3; e++) {
+            const p = tv[t * 3 + e], q = tv[t * 3 + (e + 1) % 3], k = p < q ? p * 4194304 + q : q * 4194304 + p, o = over.get(k);
+            if (o === undefined) { over.set(k, t); continue; }
+            if (!thin[t] && !thin[o]) continue;
+            const len = Math.hypot(vx[p * 3] - vx[q * 3], vx[p * 3 + 1] - vx[q * 3 + 1], vx[p * 3 + 2] - vx[q * 3 + 2]);
+            link(t, o, len); link(o, t, len);
+          }
+          settleNeedles(near.keys(), t => near.get(t), dotT, (t, o) => { for (let k = 0; k < 3; k++) tn[t * 3 + k] = tn[o * 3 + k]; thin[t] = 0; });
+        }
         for (let t = 0; t < triN; t++) {
           if (!valid[t]) continue;
           for (let e = 0; e < 3; e++) {
@@ -234,9 +246,9 @@
       window.__featureEdges = featureEdgePositions;
 
       const edgeGroup = new THREE.Group(); edgeGroup.userData.isHelper = true;
-      const _edgeMat      = new THREE.LineBasicMaterial({ color: 0x07080a, transparent: true, opacity: 0.55 });
-      const _edgeMatSel   = new THREE.LineBasicMaterial({ color: 0x2dd4a0, transparent: true, opacity: 1.0 });
-      const _edgeMatHover = new THREE.LineBasicMaterial({ color: 0x9cc4ff, transparent: true, opacity: 0.9 });
+      const _edgeMat      = new THREE.LineBasicMaterial({ color: 0x2b2521, transparent: true, opacity: 0.9 });
+      const _edgeMatSel   = new THREE.LineBasicMaterial({ color: 0xf08a3c, transparent: true, opacity: 1.0 });
+      const _edgeMatHover = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 });
       const _edgeCache = new Map();   // mesh uuid -> { lines, key, seenKey, since }
       let _edgeBuildsThisFrame = 0;
 
@@ -257,6 +269,7 @@
             if (!m.isMesh || !m.geometry || !m.visible) return;
             const mat = Array.isArray(m.material) ? m.material[0] : m.material;
             if (!mat || mat.wireframe) return;           // x-rayed / wire display
+            if (filletState.preview && filletState.preview.of === m) return;   // its stand-in has its own
             const pa = m.geometry.attributes.position; if (!pa) return;
             if (meshTriCount(m) > limit) return;
             // Nudge the surface back a hair so the outline wins the depth test.
@@ -271,7 +284,8 @@
               const stable = !e.lines || now - e.since > 220;
               if (stable && _edgeBuildsThisFrame < 1) {
                 _edgeBuildsThisFrame++;
-                const arr = featureEdgePositions(m.geometry, 32);
+                creaseNormals(m.geometry, CREASE_DEG);
+                const arr = featureEdgePositions(m.geometry, CREASE_DEG);
                 const g = new THREE.BufferGeometry();
                 g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
                 if (e.lines) { e.lines.geometry.dispose(); e.lines.geometry = g; }
@@ -315,7 +329,7 @@
         if (o === _hovered) return;
         const prev = _hovered; _hovered = o;
         if (prev && !selected.includes(prev) && prev.parent) setEmissive(prev, 0x000000);
-        if (o && !selected.includes(o) && !_xrayOrig.has(o.uuid)) setEmissive(o, 0x10202c);
+        if (o && !selected.includes(o) && !_xrayOrig.has(o.uuid)) setEmissive(o, 0x141414);
         renderer.domElement.style.cursor = o ? 'pointer' : '';
         _needsRender = true;
       }
@@ -338,7 +352,7 @@
         const hit = _hoverRay.intersectObjects(targets, true)[0];
         const h = hit ? hoverRoot(hit.object) : null;
         // A selection change resets highlights, so re-assert the hover tint.
-        if (h && h === _hovered && !selected.includes(h) && !_xrayOrig.has(h.uuid)) setEmissive(h, 0x10202c);
+        if (h && h === _hovered && !selected.includes(h) && !_xrayOrig.has(h.uuid)) setEmissive(h, 0x141414);
         setHovered(h);
       }
 

@@ -10,8 +10,6 @@
         const meshes = gatherExportMeshes();
         if (!meshes.length) return { empty: true };
 
-        const weld = makeWelder(1e-4);
-        const edges = new Map();          // welded edge -> use count
         let tris = 0, degenerate = 0, flipped = 0;
         let overhangArea = 0, totalArea = 0;
         const bbox = new THREE.Box3();
@@ -42,17 +40,6 @@
             const tilt = Math.acos(Math.max(-1, Math.min(1, n.dot(up)))) * 180 / Math.PI;
             if (tilt > 90 + (90 - o.overhang)) overhangArea += area;
 
-            // Edge bookkeeping for the watertight test.
-            const wa = weld(a), wb = weld(b), wc = weld(c);
-            const key = (p, q) => {
-              const kp = p.x + ',' + p.y + ',' + p.z, kq = q.x + ',' + q.y + ',' + q.z;
-              return kp < kq ? kp + '|' + kq : kq + '|' + kp;
-            };
-            [[wa, wb], [wb, wc], [wc, wa]].forEach(([p, q]) => {
-              if (p === q) return;
-              const k = key(p, q);
-              edges.set(k, (edges.get(k) || 0) + 1);
-            });
           }
         });
 
@@ -109,11 +96,10 @@
           }
         } catch (e) { probes = 0; }
 
-        let open = 0, nonManifold = 0;
-        edges.forEach(count => {
-          if (count === 1) open++;              // a boundary — the mesh has a hole
-          else if (count > 2) nonManifold++;    // more than two faces share an edge
-        });
+        // The same check that marks faults in the view, so the two always agree.
+        const checks = meshes.map(m => checkNow(m.geometry)), faulty = checks.filter(c => !c.ok);
+        const open = checks.reduce((s, c) => s + (c.open || 0), 0), nonManifold = checks.reduce((s, c) => s + (c.extra || 0), 0);
+        const unchecked = checks.filter(c => c.skipped).length, flat = checks.filter(c => c.flat).length;
 
         const size = new THREE.Vector3();
         bbox.getSize(size);
@@ -122,7 +108,7 @@
         return {
           meshes: meshes.length, tris,
           open, nonManifold, degenerate,
-          watertight: open === 0 && nonManifold === 0,
+          watertight: !faulty.length, faults: faulty.length ? faultWords(faulty) : '', unchecked, flat,
           thinSpots, thinnest: (thinnest === Infinity ? null : thinnest), probes,
           overhangPct: totalArea > 0 ? (overhangArea / totalArea) * 100 : 0,
           size: { x: size.x, y: size.y, z: size.z },
@@ -145,13 +131,11 @@
           rows.push('<div class="pc-row pc-' + state + '"><span class="pc-dot"></span><div><b>' +
                     label + '</b>' + (detail ? '<br><span class="pc-detail">' + detail + '</span>' : '') + '</div></div>');
 
-        if (r.watertight) row('ok', 'Watertight', 'No holes or non-manifold edges — safe to slice.');
-        else {
-          const bits = [];
-          if (r.open) bits.push(r.open + ' open edge' + (r.open === 1 ? '' : 's') + ' (holes in the surface)');
-          if (r.nonManifold) bits.push(r.nonManifold + ' non-manifold edge' + (r.nonManifold === 1 ? '' : 's') + ' (faces meeting badly)');
-          row('bad', 'Not watertight', bits.join(' · ') + '. Slicers may fill this in unpredictably.');
-        }
+        if (!r.watertight) row('bad', 'The model has a fault', r.faults.charAt(0).toUpperCase() + r.faults.slice(1) +
+          '. Slicers may guess wrongly here. Press Fix model to put it right.');
+        else if (r.unchecked) row('warn', 'Too detailed to check for faults', 'One or more parts have over 1.5 million triangles.');
+        else if (r.flat) row('warn', 'Flat part', 'A flat picture has no thickness, so it won\'t print as it is.');
+        else row('ok', 'Solid', 'No holes or faults, so it\'s safe to slice.');
 
         if (r.degenerate) row('warn', r.degenerate + ' zero-area triangle' + (r.degenerate === 1 ? '' : 's'),
           'Harmless to print, but they can upset booleans. Exporting cleans them up.');
@@ -250,12 +234,6 @@
         link.href = url; link.download = filename; link.rel = 'noopener';
         document.body.appendChild(link);
         link.click();
-
-        // iOS Safari without canShare: the click won't save, so also open the blob
-        // in a new tab as a last resort so the data is reachable.
-        const isIOS = /iP(hone|ad|od)/.test(navigator.platform) ||
-          (navigator.userAgent.includes('Mac') && 'ontouchend' in document);
-        if (isIOS && !file) { try { window.open(url, '_blank'); } catch(e){} }
 
         setTimeout(() => { URL.revokeObjectURL(url); if (link.parentNode) link.parentNode.removeChild(link); }, 1500);
       }
@@ -595,7 +573,11 @@
         clearSketchHistory();
         currentMode = 'sketching'; transformControl.detach(); selected=[]; updateFloatingHUD();
         document.getElementById('sketch-tools').style.display = 'block';
-        banner("Sketch plane set to the face. Draw your profile — it follows the surface tilt.");
+        updateFloatingHUD(); setSketchTool('line');
+        // turn to face the drawing surface
+        const face = activeSketch.n.clone(); if (face.dot(camera.position.clone().sub(activeSketch.origin)) < 0) face.negate();
+        flyCamera(activeSketch.origin.clone().addScaledVector(face, Math.min(260, Math.max(90, camera.position.distanceTo(activeSketch.origin)))).add(new THREE.Vector3(0, Math.abs(face.z) > 0.99 ? -0.5 : 0, 0)), activeSketch.origin.clone(), 380);
+        banner('Now draw. ' + SKETCH_TIPS.line);
       }
 
       function getSketchPt2D() {
@@ -611,40 +593,4 @@
         return activeSketch.origin.clone().addScaledVector(activeSketch.u, x).addScaledVector(activeSketch.v, y);
       }
 
-      function findLineIntersection(p1, p2, p3, p4) {
-        let d = (p2.x - p1.x) * (p4.y - p3.y) - (p2.y - p1.y) * (p4.x - p3.x);
-        if (Math.abs(d) < 1e-6) return null;
-        let u = ((p3.x - p1.x) * (p4.y - p3.y) - (p3.y - p1.y) * (p4.x - p3.x)) / d;
-        let v = ((p3.x - p1.x) * (p2.y - p1.y) - (p3.y - p1.y) * (p2.x - p1.x)) / d;
-        if (u >= 0.001 && u <= 0.999 && v >= 0.001 && v <= 0.999) return new THREE.Vector2(p1.x + u * (p2.x - p1.x), p1.y + u * (p2.y - p1.y));
-        return null;
-      }
-
-      function splitAllIntersections() {
-        let segments = activeSketch.segments;
-        for (let p = 0; p < 3; p++) {
-          let newSegments = []; let splitOccurred = false;
-          for (let i = 0; i < segments.length; i++) {
-            let s1 = segments[i]; let splitPoints = [];
-            for (let j = 0; j < segments.length; j++) {
-              if (i === j) continue;
-              let hit = findLineIntersection(s1.p1, s1.p2, segments[j].p1, segments[j].p2);
-              if (hit && !splitPoints.some(pt => pt.distanceTo(hit) < 1e-3)) splitPoints.push(hit);
-            }
-            if (splitPoints.length > 0) {
-              splitOccurred = true;
-              let pts = [s1.p1, ...splitPoints, s1.p2];
-              pts.sort((a, b) => a.distanceTo(s1.p1) - b.distanceTo(s1.p1));
-              for (let k = 0; k < pts.length - 1; k++) newSegments.push({ p1: pts[k], p2: pts[k+1] });
-            } else newSegments.push(s1);
-          }
-          segments = newSegments; if (!splitOccurred) break;
-        }
-        activeSketch.segments = segments;
-      }
-
-      function injectRawSegment(p1, p2) {
-        if (p1.distanceTo(p2) < 1e-2) return;
-        activeSketch.segments.push({ p1: p1.clone(), p2: p2.clone() });
-      }
 

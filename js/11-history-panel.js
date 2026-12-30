@@ -27,6 +27,9 @@
       };
 
       window.renderHistoryPanel = function () {
+        const p0 = current(), can = p0 && p0.state ? p0.state() : {};
+        [['bld-undo', can.canUndo], ['bld-redo', can.canRedo]].forEach(([id, on]) => { const b = document.getElementById(id); if (b) { b.classList.toggle('dim', !on); b.setAttribute('aria-disabled', !on); } });
+        if (!document.getElementById('history-pop').classList.contains('open')) return;   // drawn when it's opened
         const box = document.getElementById('hist-list');
         const foot = document.getElementById('hist-foot');
         if (!box) return;
@@ -62,7 +65,8 @@
 
       // Place the panel just under the History button, kept inside the viewport.
       function placePop(btn, pop) {
-        const r = btn.getBoundingClientRect();
+        let r = btn.getBoundingClientRect();
+        if (!r.width) r = { right: innerWidth - 8, bottom: 84 };     // no button on a phone: under the menus
         const w = pop.offsetWidth || 252;
         let left = r.right - w;                          // right-align with the button
         left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
@@ -78,12 +82,13 @@
         const btn = document.getElementById('bld-history');
         const pop = document.getElementById('history-pop');
         if (!btn || !pop) return;
-        btn.addEventListener('click', (e) => {
-          e.stopPropagation();
+        const toggle = () => {
           const opening = !pop.classList.contains('open');
           pop.classList.toggle('open');
-          if (opening) { renderHistoryPanel(); placePop(btn, pop); }
-        });
+          if (opening) { renderHistoryPanel(); placePop(btn, pop); const now = pop.querySelector('.hist-row.current'); if (now) now.scrollIntoView({ block: 'nearest' }); }
+        };
+        window.msHistory = { toggle };
+        btn.addEventListener('click', toggle);
         window.addEventListener('resize', () => { if (pop.classList.contains('open')) placePop(btn, pop); });
         document.getElementById('hist-close').onclick = () => pop.classList.remove('open');
         document.addEventListener('pointerdown', (e) => {

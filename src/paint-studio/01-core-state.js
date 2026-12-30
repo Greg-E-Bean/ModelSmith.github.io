@@ -17,7 +17,7 @@
       const MAX_HIST = 60;
 
       const view = document.getElementById('paint-canvas');
-      const vctx = view ? view.getContext('2d') : null;
+      let vctx = view ? view.getContext('2d') : null;
       const wrap = document.getElementById('canvas-wrap');
 
       const $ = (id) => document.getElementById(id);

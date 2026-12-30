@@ -81,7 +81,7 @@
       // A normal layer row. `inGroup` indents it and marks it as a group child.
       function buildLayerRow(l, inGroup) {
         const row = document.createElement('div');
-        row.className = 'layer-row' + (l.id === activeId ? ' active' : '') + (l.visible ? '' : ' hidden-layer') + (inGroup ? ' layer-in-group' : '');
+        row.className = 'layer-row' + (l.id === activeId ? ' active' : '') + (l.visible ? '' : ' hidden-layer') + (inGroup ? ' layer-in-group' : '') + (l.clip ? ' clipped' : '');
         const eye = document.createElement('button');
         eye.className = 'layer-eye';
         eye.innerHTML = l.visible
@@ -109,7 +109,10 @@
           tc.fillRect(xx, yy, sq, sq);
         }
         // Fit the canvas into the square without distorting its aspect ratio.
-        if (l.canvas && l.canvas.width && l.canvas.height) {
+        if (l.kind === 'adjust') {
+          tc.fillStyle = '#2d2825'; tc.fillRect(0, 0, TH * 2, TH * 2); tc.translate(TH, TH); tc.strokeStyle = tc.fillStyle = '#d99a6c'; tc.lineWidth = 5;
+          tc.beginPath(); tc.arc(0, 0, 24, 0, 7); tc.stroke(); tc.beginPath(); tc.arc(0, 0, 24, -Math.PI / 2, Math.PI / 2); tc.fill();
+        } else if (l.canvas && l.canvas.width && l.canvas.height) {
           const s = Math.min((TH*2) / l.canvas.width, (TH*2) / l.canvas.height);
           const dw = l.canvas.width * s, dh = l.canvas.height * s;
           tc.imageSmoothingQuality = 'high';
@@ -134,11 +137,11 @@
         };
         const sub = document.createElement('div');
         sub.className = 'layer-sub';
-        const bits = [l.kind === 'vector' ? 'VEC' : 'PIX'];
-        if (l.blend && l.blend !== 'source-over' && l.blend !== 'normal') bits.push(String(l.blend));
+        const bits = [l.kind === 'vector' ? 'Shapes' : l.kind === 'adjust' ? 'Adjustment' : l.texts && l.texts.length ? 'Text' : 'Pixels'];
+        if (l.clip) bits.push('clipped');
+        if (l.blend && l.blend !== 'source-over' && l.blend !== 'normal') bits.push(($('pl-blend').querySelector('[value="' + l.blend + '"]') || {}).textContent || l.blend);
         if (l.opacity != null && l.opacity < 1) bits.push(Math.round(l.opacity * 100) + '%');
-        if (l.texts && l.texts.length) bits.push('TXT');
-        if (fxActive(l)) bits.push('FX');
+        if (fxActive(l)) bits.push('effects');
         sub.textContent = bits.join(' · ');
         info.append(nm, sub);
 
@@ -167,6 +170,7 @@
               if (window.openMaskDialog) openMaskDialog(l);
             })
         );
+        if (l.locked) acts.append(mkAct('Locked. Click to unlock.', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>', true, () => { activeId = l.id; toggleLock(); }));
         row.append(grip, eye, th, info, acts);
 
         // ── Drag to reorder ────────────────────────────────────────────────
@@ -263,8 +267,12 @@
         row.onclick = () => {
           exitMaskEdit();
           if (xform) commitTransform();
-          activeId = l.id; vSel = null; renderLayerList(); syncLayerControls(); composite();
+          if (tool === 'transform') setTool('move');
+          activeId = l.id; vSel = null; osel = []; renderLayerList(); syncLayerControls(); composite(); syncProps();
+          if (l.kind === 'adjust') showPaintTab('tool', true);
         };
+        // Double-click the picture of a layer to open its effects.
+        th.ondblclick = (ev) => { ev.stopPropagation(); if (l.kind !== 'adjust') $('fx-open').click(); };
         return row;
       }
 
@@ -287,7 +295,10 @@
       let _syncFX = null;
       function syncLayerControls() {
         const l = active(); if (!l) return;
-        const b = $('pl-blend'); if (b) b.value = l.blend;
+        const b = $('pl-blend'); if (b) { b.value = l.blend || 'source-over'; b.disabled = l.kind === 'group' || l.kind === 'adjust'; }
+        const lk = $('pl-lock'), cl = $('pl-clip');
+        if (lk) { lk.classList.toggle('active', !!l.locked); lk.title = l.locked ? 'Unlock this layer' : 'Lock this layer'; }
+        if (cl) { cl.classList.toggle('active', !!l.clip); cl.disabled = l.kind === 'group'; }
         const o = $('pl-opacity'); if (o) o.value = Math.round(l.opacity * 100);
         const ov = $('pl-op-val'); if (ov) ov.textContent = Math.round(l.opacity * 100) + '%';
         if (_syncFX) _syncFX();

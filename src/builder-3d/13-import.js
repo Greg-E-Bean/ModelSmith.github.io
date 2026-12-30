@@ -10,7 +10,7 @@
         mesh.castShadow = true; mesh.receiveShadow = true;
         scene.add(mesh); objects.push(mesh);
         selected.forEach(o=>setEmissive(o,0x000000));
-        selected=[mesh]; setEmissive(mesh,0x0e3d44); attachGizmoTarget(mesh);
+        selected=[mesh]; setEmissive(mesh,0x12100e); attachGizmoTarget(mesh);
         saveHistory(); updateStatus(); updateFloatingHUD();
         // Tell the user when the file is really several loose pieces, since Ungroup
         // can split them. Skipped on very dense meshes so a big import stays instant.
@@ -42,7 +42,7 @@
 
         selected.forEach(o => setEmissive(o, 0x000000));
         selected = meshes.slice();
-        selected.forEach(m => setEmissive(m, 0x0e3d44));
+        selected.forEach(m => setEmissive(m, 0x12100e));
         if (meshes.length) attachGizmoTarget(meshes[0]);
         saveHistory(); updateStatus(); updateFloatingHUD();
         banner(`Imported ${meshes.length} separate objects from ${baseName}.`);

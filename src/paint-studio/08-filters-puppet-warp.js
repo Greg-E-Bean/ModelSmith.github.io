@@ -304,81 +304,73 @@
 
       function beginTransform() {
         const l = active();
-        if (!l || l.kind === 'vector') return banner('Transform works on a pixel layer.');
+        if (!l || l.kind === 'group' || l.kind === 'adjust') return banner('Pick a layer with something on it first.');
+        if (blockedLayer(l)) return;
+        if (floatSel) dropSelection();
         if (maskEditing) return banner('Finish editing the mask first (turn off Edit mask), then transform.');
         if (xform) return;
         let sx0, sy0, w, h, src;
         if (sel && selBounds) {
-          const { x0, y0, x1, y1 } = selBounds;
+          const { x0, y0, x1, y1 } = selRect();
           w = x1 - x0 + 1; h = y1 - y0 + 1; sx0 = x0; sy0 = y0;
           src = document.createElement('canvas'); src.width = w; src.height = h;
           const sc = src.getContext('2d');
           sc.drawImage(l.canvas, x0, y0, w, h, 0, 0, w, h);
-          const mcv = document.createElement('canvas'); mcv.width = w; mcv.height = h;
-          const mx = mcv.getContext('2d'); const mimg = mx.createImageData(w, h);
-          for (let y=0;y<h;y++) for (let x=0;x<w;x++) if (sel[(y+y0)*W+(x+x0)]) {
-            const i=(y*w+x)*4; mimg.data[i]=mimg.data[i+1]=mimg.data[i+2]=mimg.data[i+3]=255;
-          }
-          mx.putImageData(mimg,0,0);
-          sc.globalCompositeOperation='destination-in'; sc.drawImage(mcv,0,0);
+          sc.globalCompositeOperation='destination-in'; sc.drawImage(selMaskToCanvas(), -x0, -y0);
           l.ctx.save(); l.ctx.globalCompositeOperation='destination-out'; l.ctx.drawImage(selMaskToCanvas(),0,0); l.ctx.restore();
         } else {
-          w = W; h = H; sx0 = 0; sy0 = 0;
-          src = document.createElement('canvas'); src.width = W; src.height = H;
-          src.getContext('2d').drawImage(l.canvas, 0, 0);
+          const b = layerBounds(l);
+          if (!b) return banner('This layer is empty.');
+          sx0 = b.x0; sy0 = b.y0; w = b.x1 - b.x0; h = b.y1 - b.y0;
+          src = document.createElement('canvas'); src.width = w; src.height = h;
+          src.getContext('2d').drawImage(l.canvas, -sx0, -sy0);
           l.ctx.clearRect(0, 0, W, H);
         }
         xform = { canvas: src, w, h, cx: sx0 + w/2, cy: sy0 + h/2, sx: 1, sy: 1, angle: 0, mode: null, grab: null,
-                  ocx: sx0 + w/2, ocy: sy0 + h/2 };   // ocx/ocy = original centre, for a true cancel
+                  ocx: sx0 + w/2, ocy: sy0 + h/2,      // ocx/ocy = original centre, for a true cancel
+                  texts: l.texts, paint: l._paint };
+        l.texts = []; l._paint = null;          // resized text becomes pixels; Cancel puts it back
         touch(l); composite();
-        banner('Drag a corner to scale, outside to rotate, inside to move. Apply when done.');
+        banner('Drag a handle to resize, outside the box to turn. Enter to apply, Esc to cancel.');
       }
-      function xformCorners() {
-        if (!xform) return [];
-        const hw = xform.w*xform.sx/2, hh = xform.h*xform.sy/2;
-        const ca = Math.cos(xform.angle), sa = Math.sin(xform.angle);
-        return [[-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh]].map(([x,y]) => ({
-          x: xform.cx + x*ca - y*sa, y: xform.cy + x*sa + y*ca
-        }));
+      const xformBox = () => ({ cx: xform.cx, cy: xform.cy, w: xform.w * Math.abs(xform.sx), h: xform.h * Math.abs(xform.sy), a: xform.angle });
+      function stampTransform(c) {
+        c.save(); c.translate(xform.cx, xform.cy); c.rotate(xform.angle); c.scale(xform.sx, xform.sy); c.imageSmoothingQuality = 'high';
+        c.drawImage(xform.canvas, -xform.w / 2, -xform.h / 2); c.restore();
       }
-      function drawTransformOverlay() {
+      function drawTransformOverlay() { if (xform) gizDraw(xformBox()); }
+      function transformDown(e, p) {
         if (!xform) return;
-        vctx.save();
-        vctx.translate(xform.cx, xform.cy);
-        vctx.rotate(xform.angle);
-        vctx.scale(xform.sx, xform.sy);
-        vctx.drawImage(xform.canvas, -xform.w/2, -xform.h/2);
-        vctx.restore();
-        const cs = xformCorners();
-        vctx.save();
-        vctx.strokeStyle = '#5dd6ff'; vctx.lineWidth = 1.5 / zoom; vctx.setLineDash([5/zoom, 3/zoom]);
-        vctx.beginPath();
-        cs.forEach((p,i)=> i?vctx.lineTo(p.x,p.y):vctx.moveTo(p.x,p.y)); vctx.closePath(); vctx.stroke();
-        vctx.setLineDash([]);
-        vctx.fillStyle = '#5dd6ff';
-        const r = 5/zoom;
-        cs.forEach(p => { vctx.beginPath(); vctx.rect(p.x-r, p.y-r, r*2, r*2); vctx.fill(); });
-        vctx.restore();
+        const g = xformBox(); xform.grab = { ...gizHit(g, p, true), p, g, sx: xform.sx, sy: xform.sy }; drawing = true;
       }
-      function transformHit(p) {
-        if (!xform) return null;
-        const cs = xformCorners();
-        const r = 9/zoom;
-        for (let i=0;i<4;i++) if (Math.abs(p.x-cs[i].x)<r && Math.abs(p.y-cs[i].y)<r) return { mode:'scale', corner:i };
-        const dx=p.x-xform.cx, dy=p.y-xform.cy, ca=Math.cos(-xform.angle), sa=Math.sin(-xform.angle);
-        const lx=dx*ca-dy*sa, ly=dx*sa+dy*ca;
-        if (Math.abs(lx) < xform.w*xform.sx/2 && Math.abs(ly) < xform.h*xform.sy/2) return { mode:'move' };
-        return { mode:'rotate' };
+      function transformMove(e, p) {
+        if (!xform) return;
+        const d = xform.grab, g = d && d.g;
+        if (!drawing || !d) { const b = xformBox(); setCursor(gizCursor(b, gizHit(b, p, true))); return; }
+        if (d.mode === 'move') {
+          let dx = p.x - d.p.x, dy = p.y - d.p.y;
+          if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
+          xform.cx = g.cx + dx; xform.cy = g.cy + dy;
+        } else if (d.mode === 'rotate') {
+          let a = g.a + Math.atan2(p.y - g.cy, p.x - g.cx) - Math.atan2(d.p.y - g.cy, d.p.x - g.cx);
+          if (e.shiftKey) a = Math.round(a / (Math.PI / 12)) * (Math.PI / 12);
+          xform.angle = a;
+        } else {
+          const r = gizScale(g, d.hx, d.hy, p, $('pt-keep-aspect').checked !== e.shiftKey, e.altKey);
+          xform.cx = r.cx; xform.cy = r.cy; xform.sx = d.sx * r.kx; xform.sy = d.sy * r.ky;
+        }
+        composite();
+      }
+      function endTransform(keep) {
+        if (!xform) return; const back = xform.back || 'move';
+        if (keep) commitTransform(); else cancelTransform();
+        if (tool === 'transform') setTool(back);
       }
       function commitTransform() {
         const l = active();
         if (!xform || !l) { xform = null; return; }
-        l.ctx.save();
-        l.ctx.translate(xform.cx, xform.cy);
-        l.ctx.rotate(xform.angle);
-        l.ctx.scale(xform.sx, xform.sy);
-        l.ctx.drawImage(xform.canvas, -xform.w/2, -xform.h/2);
-        l.ctx.restore();
+        stampTransform(l.ctx);
+        if (sel) { sel = null; selBounds = null; }
         xform = null; touch(l);
         composite(); pushHistory('Transform'); renderLayerList();
         banner('Transform applied.');
@@ -392,6 +384,7 @@
         l.ctx.translate(xform.ocx, xform.ocy);
         l.ctx.drawImage(xform.canvas, -xform.w/2, -xform.h/2);
         l.ctx.restore();
+        l.texts = xform.texts; l._paint = xform.paint;
         xform = null; touch(l);
         composite(); banner('Transform cancelled.');
       }

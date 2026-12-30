@@ -1,6 +1,6 @@
 
     // ModelSmith version — shown in the header and logged for support.
-    window.MODELSMITH_VERSION = 'v1.9';
+    window.MODELSMITH_VERSION = 'v1.11';
     // Retire uploaded fonts cached by builds that predate the glyph-conversion
     // fixes. Their stored form is already broken, so no amount of corrected code
     // downstream can rescue them — they have to be re-read from the original file.

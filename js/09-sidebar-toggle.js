@@ -21,58 +21,11 @@
       function openDrawer(){ const s = visibleSidebar(); if (s) s.classList.add('open'); backdrop.classList.add('show'); }
       function closeDrawer(){ document.querySelectorAll('.sidebar').forEach(s => s.classList.remove('open')); backdrop.classList.remove('show'); }
 
-      function toggleSidebar(){
-        const s = visibleSidebar(); if (!s) return;
-        if (MQ.matches) {
-          s.classList.contains('open') ? closeDrawer() : openDrawer();
-        } else {
-          s.classList.toggle('collapsed');
-        }
-      }
-
-      toggle.addEventListener('click', toggleSidebar);
+      // On a computer the panel's place in the layout is kept by msLayout; on a
+      // phone it's a drawer that opens over the view.
+      window.msSide = { isDrawer: () => MQ.matches, isOpen: () => visibleSidebar().classList.contains('open'), open: openDrawer, close: closeDrawer };
+      toggle.addEventListener('click', () => msLayout.toggleSide());
       backdrop.addEventListener('click', closeDrawer);
-
-      // Flip the panel between the left and right sides of the screen — applied to
-      // both workspaces so the layout stays consistent when switching modes.
-      const flipBtn = document.getElementById('side-flip');
-      if (flipBtn) {
-        const applySide = (right) => {
-          document.querySelectorAll('.app-container').forEach(c => c.classList.toggle('panel-right', right));
-          flipBtn.title = right ? 'Move panel to the left' : 'Move panel to the right';
-        };
-        flipBtn.addEventListener('click', () => {
-          const right = !visibleContainer().classList.contains('panel-right');
-          applySide(right);
-          try { localStorage.setItem('modelsmith_panel_side', right ? 'right' : 'left'); } catch(e){}
-        });
-        // Default the properties panel to the RIGHT. That's the convention in both
-        // Photoshop and GIMP — tools down the left edge, canvas in the middle,
-        // panels on the right — and it keeps the 2D tool column hard against the
-        // left edge instead of being pushed inward by the sidebar. An explicit
-        // saved preference still wins.
-        try {
-          const saved = localStorage.getItem('modelsmith_panel_side');
-          applySide(saved ? saved === 'right' : true);
-        } catch(e){ applySide(true); }
-      }
-
-      // Hints/tips toggle: add a body class that hides all .hint text, so panels
-      // become compact once the user knows the tools. Remembered across sessions.
-      const hintsBtn = document.getElementById('hints-toggle');
-      if (hintsBtn) {
-        const applyHints = (off) => {
-          document.body.classList.toggle('hints-off', off);
-          hintsBtn.classList.toggle('active', off);
-          hintsBtn.title = off ? 'Show tips' : 'Hide tips';
-        };
-        hintsBtn.addEventListener('click', () => {
-          const off = !document.body.classList.contains('hints-off');
-          applyHints(off);
-          try { localStorage.setItem('modelsmith_hints_off', off ? '1' : '0'); } catch(e){}
-        });
-        try { if (localStorage.getItem('modelsmith_hints_off') === '1') applyHints(true); } catch(e){}
-      }
 
       // Picking a primitive/tool on a small screen should hand the view back
       // to the 3D viewport instead of leaving the drawer open over it.
@@ -85,7 +38,7 @@
       // shouldn't leave stale state from the other mode behind.
       MQ.addEventListener('change', () => {
         closeDrawer();
-        sidebar.classList.remove('collapsed');
+        msLayout.apply();
       });
     })();
 

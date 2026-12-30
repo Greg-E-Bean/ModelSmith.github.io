@@ -134,11 +134,17 @@
             b.className = 'ob-badge'; b.textContent = kids;
             t.appendChild(b);
           }
+          const fault = faultOf(o);
+          if (fault) {
+            const b = document.createElement('span');
+            b.className = 'ob-fault'; b.textContent = '!'; b.setAttribute('aria-label', 'Has a fault: ' + fault.text);
+            t.appendChild(b);
+          }
           const nm = document.createElement('span');
           nm.className = 'ob-name';
           nm.textContent = obLabel(o, kids);
           t.appendChild(nm);
-          t.title = nm.textContent + ' — click the name to rename';
+          t.title = nm.textContent + (fault ? ' has a fault: ' + fault.text : ' — click the name to rename');
           // Click the name to rename, the way Finder and Explorer do. The first
           // click on a tile selects it; clicking the name after that renames,
           // so selecting never accidentally starts an edit.
@@ -162,7 +168,7 @@
           t.ondblclick = () => {
             selected = [o];
             refreshSelectionVisual(); attachGizmoToSelection();
-            const b = document.getElementById('bld-frame-sel'); if (b) b.click();
+            frameObjects(selected);
             renderObjectBrowser();
           };
           grid.appendChild(t);
@@ -180,30 +186,36 @@
 
       function triggerUndo() {
         if (currentMode === 'sketching') { sketchUndo(); return; }
-        if (historyIndex > 0) {
-          historyIndex--; restoreStateFromSnapshot(historyTimeline[historyIndex]); banner("Undo");
-          renderHistoryPanel();
-        } else banner("Nothing to undo.");
+        settleHistory();
+        if (historyIndex <= 0) return banner('Nothing to undo.');
+        goToStep(historyIndex - 1, 'Undone: ' + (historyTimeline[historyIndex].label || 'last change'));
       }
 
       function triggerRedo() {
         if (currentMode === 'sketching') { sketchRedo(); return; }
-        if (historyIndex < historyTimeline.length - 1) {
-          historyIndex++; restoreStateFromSnapshot(historyTimeline[historyIndex]); banner("Redo");
-          renderHistoryPanel();
-        } else banner("Nothing to redo.");
+        settleHistory();
+        if (historyIndex >= historyTimeline.length - 1) return banner('Nothing to redo.');
+        goToStep(historyIndex + 1, 'Redone: ' + (historyTimeline[historyIndex + 1].label || 'last change'));
       }
 
       // Jump straight to any point in the timeline. Stepping back doesn't discard
       // anything — the later steps stay available until you make a new edit, which
       // is what replaces them.
       function jumpToHistory(i) {
+        settleHistory();
         if (i < 0 || i >= historyTimeline.length || i === historyIndex) return;
+        goToStep(i, historyTimeline[i].label || 'Jumped');
+      }
+      function goToStep(i, msg) {
+        if (transformControl.dragging) return;        // let go of the part first
         historyIndex = i;
         restoreStateFromSnapshot(historyTimeline[i]);
-        renderHistoryPanel();
-        banner(historyTimeline[i].label || 'Jumped');
+        renderHistoryPanel(); scheduleSessionSave();
+        banner(msg);
       }
+      // A change still waiting to be recorded has to be a step before undo can
+      // take it back.
+      function settleHistory() { if (_historySoon) saveHistory(); }
 
       // ── Edit actions (shared by toolbar buttons and keyboard shortcuts) ──
       function deleteSelected() {
@@ -257,11 +269,9 @@
       }
 
       function cloneObject(src, offset = 25) {
-        const c = src.clone();
-        if (src.geometry) c.geometry = src.geometry.clone();
-        if (src.material) c.material = Array.isArray(src.material) ? src.material.map(m => m.clone()) : src.material.clone();
+        const c = withoutXray(() => deepClone(src, g => g.clone()));
+        c.traverse(o => { delete o.userData.msId; });    // a copy is a new object, not the same one twice
         c.position.x += offset;
-        c.userData = cloneUserData(src.userData || {});
         return c;
       }
 

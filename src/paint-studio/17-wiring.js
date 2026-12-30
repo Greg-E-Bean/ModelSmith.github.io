@@ -1,24 +1,20 @@
       // ── Wiring ──────────────────────────────────────────────────────────────
       function wire() {
         if (!view) return;
-        // passive:false is required or the browser ignores preventDefault on touch,
-        // and the gesture-dodge returns. touch-action:none in CSS covers most of it,
-        // but Safari still needs the explicit non-passive listener.
-        view.addEventListener('pointerdown', onDown, { passive: false });
-        view.addEventListener('pointermove', onMove, { passive: false });
-        view.addEventListener('pointerleave', () => { if (cursorPos) { cursorPos = null; composite(); } });
-        view.addEventListener('pointerup', onUp);
-        view.addEventListener('pointercancel', onUp);
-        view.addEventListener('dblclick', () => { if (tool === 'pen') finishPen(); });
+        setupView();
+        $('paint-viewport').addEventListener('dblclick', (e) => {
+          if (e.target.closest('.ps-ruler')) return;
+          if (tool === 'pen') finishPen(); else if (tool === 'polylasso') polyDone(); else if (tool === 'crop') applyCrop();
+          else if (tool === 'vedit') pointsDouble(pos(e)); else if (tool === 'transform') endTransform(true);
+          else if (tool === 'objsel' && osel.length) setTool('vedit');
+        });
 
         buildRail();
 
         $('ps-tol').oninput = e => $('ps-tol-val').textContent = e.target.value + '%';
         const selAll = () => { selFromMask(new Uint8Array(W * H).fill(1)); composite(); banner('Selected the whole canvas.'); };
         const selNone = () => { clearSelection(); banner('Deselected.'); };
-        $('ps-sel-all').onclick = selAll;
-        $('ps-sel-none').onclick = selNone;
-        $('ps-sel-all2').onclick = selAll;
+        $('ps-sel-all2').onclick = () => { if ((tool === 'objsel' || tool === 'vedit') && objLayer()) selectAllObjects(); else selAll(); };
         $('ps-sel-none2').onclick = selNone;
         $('ps-sel-invert').onclick = () => { invertSelection(); banner('Selection inverted.'); };
         $('ps-hard').oninput = e => $('ps-hard-val').textContent = e.target.value + '%';
@@ -40,11 +36,13 @@
         };
         // Re-run magic select live when its settings change, so the slider is
         // something you can feel rather than guess at.
+        // It starts again from what was selected before the click.
+        const againMagic = () => { if (tool !== 'magic' || !lastMagic) return; sel = lastMagic.was; if (sel) selFromMask(sel); magicSelect(lastMagic.x, lastMagic.y, lastMagic.op); composite(); };
         ['ps-invert', 'ps-global'].forEach(id => {
           const el = $(id);
-          if (el) el.onchange = () => { if (tool === 'magic' && lastMagic) { magicSelect(lastMagic.x, lastMagic.y); composite(); } };
+          if (el) el.onchange = againMagic;
         });
-        $('ps-tol').onchange = () => { if (tool === 'magic' && lastMagic) { magicSelect(lastMagic.x, lastMagic.y); composite(); } };
+        $('ps-tol').onchange = againMagic;
         // text: share the 3D side's font list and uploader
         syncFontList();
         $('ps-font-upload').onclick = () => {
@@ -67,6 +65,7 @@
           $('ps-size-val').textContent = e.target.value;
           toolSizes[sizeFor(tool)] = parseInt(e.target.value) || 12;
           updateLiveText({});   // shape/text previews follow the slider live
+          if (sizeFor(tool) === 'shape' && objectMode()) setStyle({ width: toolSizes.shape });
         };
         $('ps-flow').oninput = e => $('ps-flow-val').textContent = e.target.value + '%';
         if ($('ps-sides')) $('ps-sides').oninput = e => {
@@ -99,152 +98,146 @@
           banner(vSnapEnabled ? 'Angle-snap on — lines lock to 0/45/90°, boxes to square.' : 'Angle-snap off — freehand shapes.');
         };
         // ── Menu bar ──────────────────────────────────────────────────────────
-        // Everything here already existed somewhere — behind a tab, a popover or a
-        // button on a panel you had to find first. Gathering the commands under
-        // File / Edit / Layer / Filter / View puts them where anyone coming from
-        // Photoshop or GIMP will look, without changing what they do.
-        const MENUS = [
+        // Every 2D command, each in one place. Same menu builder as the 3D side.
+        const press = (id) => () => $(id).click();
+        const noObj = () => !objectMode(), twoObj = () => !objectMode() || osel.length < 2;
+        const noSel = () => !sel, notRaster = () => { const l = active(); return !l || l.kind === 'group'; };
+        msMenus.build('paint-menubar', 'paint', [
           { name: 'File', items: [
-            { label: 'New / clear artwork',   fn: () => $('pf-clear') && $('pf-clear').click() },
+            { label: 'New artwork…',         icon: 'newdoc', fn: press('pf-clear') },
+            { label: 'Open picture, PSD or SVG…', icon: 'import', k: 'open', fn: press('pf-open') },
+            { label: 'Image from text…',     icon: 'image', fn: () => openTextToImage() },
             { sep: true },
-            { label: 'Open image as layer…',  fn: () => $('pf-open') && $('pf-open').click() },
-            { label: 'Import image…',         fn: () => $('pl-import') && $('pl-import').click() },
-            { sep: true },
-            { label: 'Export image…',         fn: () => window.openExportDialog && openExportDialog('all') },
-            { label: 'Export current layer…', fn: () => window.openExportDialog && openExportDialog('layer') },
+            { label: 'Export image…',        icon: 'export', k: 'export', fn: () => openExportDialog('all') },
+            { label: 'Export this layer…',   icon: 'export', adv: true, off: notRaster, fn: () => openExportDialog('layer') },
             { sep: true },
             { menulabel: 'Send to 3D' },
-            { label: 'Extrude shape (Image → 3D)', fn: () => $('pf-to3d') && $('pf-to3d').click() },
-            { label: 'Use as texture',             fn: () => $('pf-to3d-tex') && $('pf-to3d-tex').click() },
-            { label: 'Place as flat image',        fn: () => $('pf-to3d-plane') && $('pf-to3d-plane').click() }
+            { label: 'As a solid shape',         icon: 'to3d', fn: press('pf-to3d') },
+            { label: 'As a flat picture',        icon: 'image', adv: true, fn: press('pf-to3d-plane') },
+            { label: 'As colour on a 3D part',   icon: 'brush', adv: true, fn: press('pf-to3d-tex') }
           ]},
           { name: 'Edit', items: [
-            { label: 'Undo',        fn: () => undo(),  key: 'Ctrl Z' },
-            { label: 'Redo',        fn: () => redo(),  key: 'Ctrl ⇧ Z' },
+            { label: 'Undo',     icon: 'undo', k: 'undo', off: () => histIndex <= 0, fn: () => undo() },
+            { label: 'Redo',     icon: 'redo', k: 'redo', off: () => histIndex >= history.length - 1, fn: () => redo() },
+            { label: 'History…', icon: 'history', k: 'history', fn: () => msHistory.toggle() },
             { sep: true },
-            { label: 'Select all',  fn: () => { const m = new Uint8Array(W*H).fill(1); selFromMask(m); composite(); banner('Selected the whole canvas.'); }, key: 'Ctrl A' },
-            { label: 'Deselect',    fn: () => { clearSelection(); composite(); banner('Deselected.'); }, key: 'Ctrl D' },
-            { label: 'Invert selection', fn: () => msImageOps.invertSel(), key: 'Ctrl ⇧ I' },
-            { label: 'Grow selection 4 px',   fn: () => msImageOps.modifySel(4) },
-            { label: 'Shrink selection 4 px', fn: () => msImageOps.modifySel(-4) },
+            { label: 'Cut',         icon: 'cut', k: 'cut', fn: () => copyArt(true) },
+            { label: 'Copy',        icon: 'dup', k: 'copy', fn: () => copyArt(false) },
+            { label: 'Copy everything visible', icon: 'dup', adv: true, fn: () => copyArt(false, true) },
+            { label: 'Paste',       icon: 'paste', k: 'paste', off: () => !clip, fn: () => pasteArt() },
+            { label: 'Delete selected', icon: 'trash', k: 'clear', off: () => noSel() && !objectMode(), fn: () => Keys.run.paint.clear() },
             { sep: true },
-            { label: 'Keyboard shortcuts…', fn: () => $('keys-open') && $('keys-open').click() },
-            { label: 'Search commands…', fn: () => window.openCommandPalette && openCommandPalette(), key: 'Ctrl K' }
+            { label: 'Fill with main colour',   icon: 'brush', k: 'fillFg', fn: () => fillPixels(fg) },
+            { label: 'Fill with second colour', icon: 'brush', k: 'fillBg', adv: true, fn: () => fillPixels(bg) },
+            { sep: true },
+            { label: 'Reset colours to black and white', icon: 'invert', k: 'defaultColors', fn: () => Keys.run.paint.defaultColors() },
+            { label: 'Swap the two colours', icon: 'flip', k: 'swapColors', fn: press('dk-swap') }
+          ]},
+          { name: 'Select', items: [
+            { label: 'Select all',   icon: 'selall', k: 'selectAll', fn: press('ps-sel-all2') },
+            { label: 'Deselect',     icon: 'desel', k: 'deselect', off: noSel, fn: press('ps-sel-none2') },
+            { label: 'Invert selection', icon: 'invert', k: 'invertSel', adv: true, fn: () => msImageOps.invertSel() },
+            { sep: true },
+            { label: 'Grow by 4 px',   icon: 'zoomin', off: noSel, adv: true, fn: () => msImageOps.modifySel(4) },
+            { label: 'Shrink by 4 px', icon: 'zoomout', off: noSel, adv: true, fn: () => msImageOps.modifySel(-4) }
           ]},
           { name: 'Image', items: [
-            { label: 'Canvas size…',          fn: () => window.openCanvasSize && openCanvasSize() },
-            { label: 'Crop to selection',     fn: () => msImageOps.crop() },
-            { label: 'Trim empty edges',      fn: () => msImageOps.trim() },
+            { label: 'Image size…',       icon: 'frame', fn: openImageSize },
+            { label: 'Canvas size…',      icon: 'crop', fn: () => openCanvasSize() },
+            { label: 'Crop to selection', icon: 'crop', off: noSel, fn: () => msImageOps.crop() },
+            { label: 'Trim empty edges',  icon: 'crop', adv: true, fn: () => msImageOps.trim() },
             { sep: true },
-            { menulabel: 'Rotate canvas' },
-            { label: 'Rotate 90° clockwise',     fn: () => msImageOps.rotate(90) },
-            { label: 'Rotate 90° anticlockwise', fn: () => msImageOps.rotate(270) },
-            { label: 'Rotate 180°',              fn: () => msImageOps.rotate(180) },
-            { label: 'Flip canvas horizontal',   fn: () => msImageOps.flip(true) },
-            { label: 'Flip canvas vertical',     fn: () => msImageOps.flip(false) },
-            { sep: true },
-            { menulabel: 'Current layer' },
-            { label: 'Flip layer horizontal',    fn: () => $('pi-flip-h') && $('pi-flip-h').click() },
-            { label: 'Flip layer vertical',      fn: () => $('pi-flip-v') && $('pi-flip-v').click() }
+            { menulabel: 'Whole picture' },
+            { label: 'Turn right 90°',     icon: 'rotate', fn: () => msImageOps.rotate(90) },
+            { label: 'Turn left 90°',      icon: 'rotate', fn: () => msImageOps.rotate(270) },
+            { label: 'Turn upside down',   icon: 'rotate', adv: true, fn: () => msImageOps.rotate(180) },
+            { label: 'Flip left to right', icon: 'flip', fn: () => msImageOps.flip(true) },
+            { label: 'Flip top to bottom', icon: 'flip', fn: () => msImageOps.flip(false) }
           ]},
           { name: 'Layer', items: [
-            { label: 'New layer',          fn: () => $('pl-add') && $('pl-add').click() },
-            { label: 'New vector layer',   fn: () => $('pl-add-vec') && $('pl-add-vec').click() },
-            { label: 'New group',          fn: () => $('pl-add-group') && $('pl-add-group').click() },
-            { label: 'QR / Barcode…',      fn: () => window.msRevealQR2D && msRevealQR2D() },
-            { label: 'Duplicate layer',    fn: () => $('pl-dup') && $('pl-dup').click() },
-            { label: 'Delete layer',       fn: () => $('pl-del') && $('pl-del').click() },
+            { label: 'New layer',        icon: 'layer', k: 'newLayer', fn: press('pl-add') },
+            { label: 'New vector layer', icon: 'layer', adv: true, fn: press('pl-add-vec') },
+            { label: 'New group',        icon: 'group', adv: true, fn: press('pl-add-group') },
+            { label: 'New QR code / barcode…', icon: 'qr', fn: () => msRevealQR2D() },
             { sep: true },
-            { menulabel: 'Arrange' },
-            { label: 'Move up',            fn: () => $('pl-up') && $('pl-up').click() },
-            { label: 'Move down',          fn: () => $('pl-down') && $('pl-down').click() },
+            { label: 'New adjustment layer', icon: 'adjust', items: Object.entries(ADJUST).map(([k, d]) => ({ label: d.name + ' layer', icon: 'adjust', k: { levels: 'levels', hue: 'hueSat' }[k], fn: () => addAdjustment(k) })) },
             { sep: true },
-            { label: 'Merge down',         fn: () => $('pl-merge') && $('pl-merge').click() },
-            { label: 'Rasterize layer',    fn: () => $('pl-rasterize') && $('pl-rasterize').click() },
-            { label: 'Flatten text',       fn: () => $('pl-flatten-text') && $('pl-flatten-text').click() },
+            { label: 'Duplicate, or copy selection to a layer', icon: 'dup', k: 'dupLayer', fn: () => layerViaCopy() },
+            { label: 'Delete',           icon: 'trash', fn: press('pl-del') },
             { sep: true },
-            { label: 'Add layer mask',     fn: () => $('pl-mask-add') && $('pl-mask-add').click() },
-            { label: 'Layer effects…',     fn: () => $('fx-open') && $('fx-open').click() }
+            { label: 'Locked',              check: () => !!(active() && active().locked), fn: () => toggleLock() },
+            { label: 'Clip to layer below', k: 'clipLayer', adv: true, check: () => !!(active() && active().clip), fn: () => toggleClip() },
+            { sep: true },
+            { label: 'Move up',          icon: 'up', k: 'layerUp', fn: press('pl-up') },
+            { label: 'Move down',        icon: 'down', k: 'layerDown', fn: press('pl-down') },
+            { label: 'Flip layer left to right', icon: 'flip', adv: true, fn: press('pi-flip-h') },
+            { label: 'Flip layer top to bottom', icon: 'flip', adv: true, fn: press('pi-flip-v') },
+            { sep: true },
+            { label: 'Effects…',         icon: 'adjust', adv: true, fn: press('fx-open') },
+            { label: 'Mask',             icon: 'mask', adv: true, items: [
+              { label: 'Add mask, from the selection if there is one', icon: 'mask', fn: () => addMaskFromSelection() }, { label: 'Edit mask', icon: 'brush', fn: press('pl-mask-paint') },
+              { label: 'Invert mask', icon: 'invert', fn: press('pl-mask-invert') }, { label: 'Apply mask', icon: 'merge', fn: press('pl-mask-apply') },
+              { label: 'Delete mask', icon: 'trash', fn: press('pl-mask-del') } ] },
+            { sep: true },
+            { label: 'Merge down',           icon: 'merge', k: 'mergeDown', fn: press('pl-merge') },
+            { label: 'Turn shapes into pixels', icon: 'image', adv: true, fn: press('pl-rasterize') },
+            { label: 'Turn text into pixels', icon: 'text', adv: true, fn: press('pl-flatten-text') }
+          ]},
+          { name: 'Object', items: [
+            { label: 'Duplicate object', icon: 'dup', off: noObj, fn: () => duplicateObjects() },
+            { label: 'Group objects',   icon: 'group', k: 'group', off: () => osel.length < 2, fn: () => groupObjects(true) },
+            { label: 'Ungroup objects', icon: 'group', k: 'ungroup', off: () => !osel.some(s => s.gid), fn: () => groupObjects(false) },
+            { sep: true },
+            { label: 'Order', icon: 'layer', items: [
+              { label: 'Bring to front', icon: 'up', off: noObj, fn: () => arrangeObjects('front') }, { label: 'Bring forward', icon: 'up', off: noObj, fn: () => arrangeObjects('up') },
+              { label: 'Send backward', icon: 'down', off: noObj, fn: () => arrangeObjects('down') }, { label: 'Send to back', icon: 'down', off: noObj, fn: () => arrangeObjects('back') } ] },
+            { label: 'Line up', icon: 'centre', items: [['left', 'Left edges'], ['centre', 'Centres, across'], ['right', 'Right edges'], ['top', 'Top edges'], ['middle', 'Middles, up and down'], ['bottom', 'Bottom edges']].map(([k, label]) => ({ label, icon: 'centre', fn: () => alignTo(k) })).concat([
+              { sep: true }, { label: 'Space out across', icon: 'centre', adv: true, fn: () => spreadObjects(true) }, { label: 'Space out up and down', icon: 'centre', adv: true, fn: () => spreadObjects(false) } ]) },
+            { label: 'Combine', icon: 'merge', items: [
+              { label: 'Unite into one', icon: 'merge', off: twoObj, fn: () => combineObjects('unite') }, { label: 'Cut the front out of the back', icon: 'subtract', off: twoObj, fn: () => combineObjects('subtract') },
+              { label: 'Keep only the overlap', icon: 'merge', off: twoObj, fn: () => combineObjects('intersect') }, { label: 'Leave out the overlap', icon: 'merge', off: twoObj, fn: () => combineObjects('exclude') } ] },
+            { sep: true },
+            { label: 'Flip object left to right', icon: 'flip', off: noObj, fn: () => flipObjects(true) },
+            { label: 'Flip object top to bottom', icon: 'flip', off: noObj, fn: () => flipObjects(false) },
+            { label: 'Turn into a path', icon: 'path', adv: true, off: noObj, fn: () => objectsToPaths() }
           ]},
           { name: 'Filter', items: [
-            { menulabel: 'Adjust' },
-            { label: 'Brightness / contrast…', fn: () => showPaintTab('image') },
-            { label: 'Levels…',                fn: () => showPaintTab('image') },
-            { label: 'Curves…',                fn: () => showPaintTab('image') },
-            { label: 'Invert colours',  fn: () => $('pi-invert') && $('pi-invert').click() },
-            { label: 'Greyscale',       fn: () => $('pi-grayscale') && $('pi-grayscale').click() },
-            { label: 'Sepia',           fn: () => $('pi-sepia') && $('pi-sepia').click() },
-            { label: 'Threshold',       fn: () => $('pi-threshold') && $('pi-threshold').click() },
-            { label: 'Posterize',       fn: () => $('pi-posterize') && $('pi-posterize').click() },
+            { menulabel: 'Light and colour' },
+            { label: 'Brightness and colour…', icon: 'adjust', fn: () => msLayout.reveal('psub-adjust') },
+            { label: 'Levels…',     icon: 'adjust', adv: true, fn: () => msLayout.reveal('psub-levels') },
+            { label: 'Curves…',     icon: 'adjust', adv: true, fn: () => msLayout.reveal('psub-curves') },
+            { label: 'Invert',      icon: 'invert', k: 'invertColors', fn: press('pi-invert') },
+            { label: 'Greyscale',   icon: 'invert', fn: press('pi-grayscale') },
+            { label: 'Sepia',       icon: 'invert', adv: true, fn: press('pi-sepia') },
+            { label: 'Threshold',   icon: 'invert', adv: true, fn: press('pi-threshold') },
+            { label: 'Posterise',   icon: 'invert', adv: true, fn: press('pi-posterize') },
             { sep: true },
-            { menulabel: 'Stylise' },
-            { label: 'Blur',        fn: () => $('pi-blur') && $('pi-blur').click() },
-            { label: 'Sharpen',     fn: () => $('pi-sharpen') && $('pi-sharpen').click() },
-            { label: 'Emboss',      fn: () => $('pi-emboss') && $('pi-emboss').click() },
-            { label: 'Find edges',  fn: () => $('pi-edges') && $('pi-edges').click() },
-            { label: 'Pixelate',    fn: () => $('pi-pixelate') && $('pi-pixelate').click() },
-            { label: 'Add noise',   fn: () => $('pi-noise') && $('pi-noise').click() },
-            { label: 'Vignette',    fn: () => $('pi-vignette') && $('pi-vignette').click() },
+            { menulabel: 'Style' },
+            { label: 'Blur…',       icon: 'blur', fn: press('pi-blur') },
+            { label: 'Sharpen',     icon: 'blur', fn: press('pi-sharpen') },
+            { label: 'More styles', icon: 'views', adv: true, items: [
+              { label: 'Emboss', icon: 'blur', fn: press('pi-emboss') }, { label: 'Find edges', icon: 'blur', fn: press('pi-edges') },
+              { label: 'Pixelate', icon: 'views', fn: press('pi-pixelate') }, { label: 'Add noise', icon: 'blur', fn: press('pi-noise') },
+              { label: 'Vignette', icon: 'blur', fn: press('pi-vignette') } ] },
             { sep: true },
             { menulabel: 'Distort' },
-            { label: 'Puppet warp', fn: () => $('pi-puppet') && $('pi-puppet').click() },
-            { label: 'Ripple',      fn: () => $('pi-ripple') && $('pi-ripple').click() }
+            { label: 'Puppet warp', icon: 'warp', adv: true, fn: press('pi-puppet') },
+            { label: 'Ripple',      icon: 'warp', adv: true, fn: press('pi-ripple') }
           ]},
-          { name: 'View', items: [
-            { label: 'Panels…', fn: () => window.openPanelManager && openPanelManager() },
+          { name: 'Tools', items: toolMenu },
+          { name: 'View', items: () => [
+            { label: 'Zoom in',       icon: 'zoomin', k: 'zoomIn', fn: press('ps-zoom-in') },
+            { label: 'Zoom out',      icon: 'zoomout', k: 'zoomOut', fn: press('ps-zoom-out') },
+            { label: 'Fit to screen', icon: 'frame', k: 'zoomFit', fn: press('ps-zoom-fit') },
             { sep: true },
-            { label: 'Zoom in',   fn: () => $('ps-zoom-in') && $('ps-zoom-in').click() },
-            { label: 'Zoom out',  fn: () => $('ps-zoom-out') && $('ps-zoom-out').click() },
-            { label: 'Fit to screen', fn: () => $('ps-zoom-fit') && $('ps-zoom-fit').click() },
+            { label: 'Snap to guides and objects', check: () => snapOn, fn: () => toggleSnap() },
+            { label: 'Clear guides', icon: 'trash', off: () => !guides.v.length && !guides.h.length, fn: () => clearGuides() },
             { sep: true },
-            { label: 'Layers panel',   fn: () => showPaintTab('layers') },
-            { label: 'Tool options',   fn: () => showPaintTab('tool') },
-            { label: 'Image panel',    fn: () => showPaintTab('image') }
+            ...msLayout.menu('paint'),
+            { sep: true },
+            ...msHelpMenu()
           ]}
-        ];
-        function buildMenus() {
-          const bar = $('paint-menubar'); if (!bar) return;
-          bar.innerHTML = '';
-          let openDrop = null;
-          const closeAll = () => {
-            bar.querySelectorAll('.menu-drop').forEach(d => d.classList.remove('open'));
-            bar.querySelectorAll('.menu-btn').forEach(b => b.classList.remove('open'));
-            openDrop = null;
-          };
-          MENUS.forEach(m => {
-            const wrap = document.createElement('div');
-            wrap.style.position = 'relative';
-            const btn = document.createElement('button');
-            btn.className = 'menu-btn'; btn.textContent = m.name;
-            const drop = document.createElement('div');
-            drop.className = 'menu-drop';
-            m.items.forEach(it => {
-              if (it.sep) { const s = document.createElement('div'); s.className = 'menu-sep'; drop.appendChild(s); return; }
-              if (it.menulabel) { const l = document.createElement('div'); l.className = 'menu-label'; l.textContent = it.menulabel; drop.appendChild(l); return; }
-              const b = document.createElement('button');
-              b.className = 'menu-item';
-              b.innerHTML = '<span' + (it.cls ? ' class="' + it.cls + '"' : '') + '>' + it.label + '</span>' +
-                          (it.key ? '<span class="mi-key">' + it.key + '</span>' : '');
-              b.onclick = () => { closeAll(); try { it.fn(); } catch (e) { console.error(e); } };
-              drop.appendChild(b);
-            });
-            btn.onclick = (e) => {
-              e.stopPropagation();
-              const wasOpen = drop.classList.contains('open');
-              closeAll();
-              if (!wasOpen) { drop.classList.add('open'); btn.classList.add('open'); openDrop = drop; }
-            };
-            // Hovering across the bar with a menu open switches menus, as desktop
-            // apps do — otherwise you have to click each one.
-            btn.onmouseenter = () => {
-              if (openDrop && openDrop !== drop) { closeAll(); drop.classList.add('open'); btn.classList.add('open'); openDrop = drop; }
-            };
-            wrap.append(btn, drop);
-            bar.appendChild(wrap);
-          });
-          document.addEventListener('click', closeAll);
-        }
-        buildMenus();
+        ]);
 
         // ── Colour wheel ──────────────────────────────────────────────────────
         // A hue ring with a saturation/value square inside it, the way GIMP and
@@ -411,7 +404,7 @@
           if (g) g.style.background = toHex(bg);
         }
         const fgSw = $('dk-fg-sw');
-        if (fgSw) fgSw.onclick = () => { showPaintTab('colour'); banner('Foreground — pick with the wheel below.'); };
+        if (fgSw) fgSw.onclick = () => { showPaintTab('colour'); banner('Pick the main colour with the wheel.'); };
         const bgSw = $('dk-bg-sw');
         if (bgSw) bgSw.onclick = () => {
           const t = fg; fg = bg; bg = t; syncColorUI(); syncFgBg();
@@ -629,7 +622,7 @@
         // Collapsible subsections in the Layers tab. Open/closed state is
         // remembered so the panel comes back the way you left it.
         const LSUB_KEY = 'modelsmith_lsub_v1';
-        let lsubState = { fx:false, mask:false, new:true, shape:false };
+        let lsubState = { fx:true, mask:true, new:true, qr2d:true };
         try {
           const raw = localStorage.getItem(LSUB_KEY);
           if (raw) lsubState = Object.assign(lsubState, JSON.parse(raw));
@@ -888,17 +881,14 @@
           vSel = null; renderLayerList(); composite(); pushHistory();
           banner('Vector layer baked into pixels.');
         };
-        if ($('pl-unite')) $('pl-unite').onclick = () => uniteOverlaps();
-        if ($('pl-mask-add')) $('pl-mask-add').onclick = addMask;
+        if ($('pl-mask-add')) $('pl-mask-add').onclick = addMaskFromSelection;
         if ($('pl-mask-paint')) $('pl-mask-paint').onclick = toggleMaskPaint;
         if ($('pl-mask-invert')) $('pl-mask-invert').onclick = invertMask;
         if ($('pl-mask-apply')) $('pl-mask-apply').onclick = applyMask;
         if ($('pl-mask-del')) $('pl-mask-del').onclick = deleteMask;
-        if ($('pt-commit')) $('pt-commit').onclick = commitTransform;
-        if ($('pt-cancel')) $('pt-cancel').onclick = cancelTransform;
-        if ($('pl-shape-copy')) $('pl-shape-copy').onclick = () => copyShape(false);
-        if ($('pl-shape-cut')) $('pl-shape-cut').onclick = () => copyShape(true);
-        if ($('pl-shape-paste')) $('pl-shape-paste').onclick = () => pasteShape();
+        $('pt-commit').onclick = () => endTransform(true);
+        $('pt-cancel').onclick = () => endTransform(false);
+        wireProps(); wireClipboard();
         if ($('pl-flatten-text')) $('pl-flatten-text').onclick = () => {
           const l = active();
           if (!l || !l.texts || !l.texts.length) return banner('No editable text on this layer.');
@@ -911,14 +901,18 @@
         $('pl-dup').onclick = () => {
           const l = active(); if (!l) return;
           if (l.kind === 'group') return banner('Select a layer to duplicate, not a group.');
-          const n = addLayer(l.kind, l.name + ' copy');
-          n.ctx.drawImage(l.canvas, 0, 0);
-          n.shapes = JSON.parse(JSON.stringify(l.shapes || []));
-          n.blend = l.blend; n.opacity = l.opacity; n.groupId = l.groupId || null;
+          exitMaskEdit();
+          const n = makeLayer(l.name + ' copy', l.kind); layers.splice(layers.indexOf(l) + 1, 0, n); activeId = n.id;
+          // Everything the layer has: text, mask, effects and adjustment too.
+          n.ctx.drawImage(l.texts && l.texts.length && l._paint ? l._paint : l.canvas, 0, 0);
+          n.shapes = copyOf(l.shapes) || []; regroup(n.shapes); n.texts = copyOf(l.texts) || []; if (n.texts.length) renderTextLayer(n);
+          n.blend = l.blend; n.opacity = l.opacity; n.groupId = l.groupId || null; n.clip = !!l.clip; n.adj = copyOf(l.adj) || null; n.fx = copyOf(l.fx) || null;
+          if (l.mask) { ensureMask(n); n.maskCtx.drawImage(l.mask, 0, 0); n._maskRev++; }
           composite(); renderLayerList(); pushHistory();
         };
         $('pl-del').onclick = () => {
           const cur = active();
+          if (cur && blockedLayer(cur)) return;
           exitMaskEdit();
           if (xform) cancelTransform();
           const i = layers.findIndex(l => l.id === activeId);
@@ -957,10 +951,14 @@
           if (i <= 0) return banner('Nothing below to merge into.');
           const top = layers[i], below = layers[i-1];
           if (below.kind === 'group') return banner('Can\'t merge into a group header.');
-          below.ctx.save();
-          below.ctx.globalAlpha = top.opacity;
-          below.ctx.globalCompositeOperation = top.blend || 'source-over';
-          below.ctx.drawImage(top.canvas, 0, 0); touch(below);
+          if (blockedLayer(top) || blockedLayer(below)) return;
+          if (below.kind === 'adjust') return banner('There’s an adjustment layer underneath. Move this layer below it first.');
+          exitMaskEdit();
+          if (top.kind === 'vector' && below.kind === 'vector' && !top.mask && !top.fx && !top.clip && top.opacity === 1 && top.blend === 'source-over') {
+            below.shapes.push(...top.shapes); renderVector(below); layers.splice(i, 1); activeId = below.id; osel = [];
+            composite(); renderLayerList(); pushHistory('Merged down'); return banner('Merged. The shapes are still editable.');
+          }
+          below.ctx.save(); drawLayerTo(below.ctx, top); touch(below); below.texts = []; below._paint = null;     // as it looked, mask and effects included
           below.ctx.restore();
           if (below.kind === 'vector') { below.kind = 'raster'; below.shapes = []; }
           layers.splice(i, 1); activeId = below.id;
@@ -981,17 +979,11 @@
         $('pi-sat').oninput = e => $('pi-sat-val').textContent = e.target.value;
         $('pi-resize').onclick = () => {
           const nw = parseInt($('pi-w').value), nh = parseInt($('pi-h').value);
-          layers.forEach(l => {
-            if (l.kind === 'group') return;
-            const tmp = document.createElement('canvas'); tmp.width = nw; tmp.height = nh;
-            tmp.getContext('2d').drawImage(l.canvas, 0, 0);
-            l.canvas = tmp; l.ctx = tmp.getContext('2d', { willReadFrequently: true });
-          });
-          W = nw; H = nh; view.width = W; view.height = H;
-          touchAll(); fitZoom(); composite(); pushHistory(); banner(`Canvas is now ${W}×${H}.`);
+          cropToRect(0, 0, nw, nh, 'Canvas resized');
         };
-        $('pi-apply-adjust').onclick = applyAdjust;
-        $('pi-blur').onclick = blurLayer;
+        $('pi-apply-adjust').onclick = () => onPixels(applyAdjust);
+        $('pi-blur').onclick = () => openToolDialog('psub-blur', 'Blur', 'pi-blur-go', 'Blur');
+        $('pi-blur-go').onclick = () => onPixels(blurLayer);
         $('pi-flip-h').onclick = () => flip(true);
         $('pi-flip-v').onclick = () => flip(false);
         // hue slider label
@@ -1000,35 +992,36 @@
         if ($('pi-lvl-black')) $('pi-lvl-black').oninput = e => { $('pi-lvl-black-val').textContent = e.target.value; };
         if ($('pi-lvl-white')) $('pi-lvl-white').oninput = e => { $('pi-lvl-white-val').textContent = e.target.value; };
         if ($('pi-lvl-gamma')) $('pi-lvl-gamma').oninput = e => { $('pi-lvl-gamma-val').textContent = (e.target.value/100).toFixed(2); };
-        if ($('pi-apply-levels')) $('pi-apply-levels').onclick = applyLevels;
+        if ($('pi-apply-levels')) $('pi-apply-levels').onclick = () => onPixels(applyLevels);
         // curves
-        if ($('pi-apply-curve')) $('pi-apply-curve').onclick = applyCurve;
+        if ($('pi-apply-curve')) $('pi-apply-curve').onclick = () => onPixels(applyCurve);
         if ($('pi-curve-reset')) $('pi-curve-reset').onclick = () => { curvePts = [{x:0,y:0},{x:1,y:1}]; drawCurveEditor(); };
         wireCurveEditor();
         drawCurveEditor();
         // filters
-        if ($('pi-invert')) $('pi-invert').onclick = invertLayer;
-        if ($('pi-threshold')) $('pi-threshold').onclick = thresholdLayer;
-        if ($('pi-posterize')) $('pi-posterize').onclick = posterizeLayer;
-        if ($('pi-sharpen')) $('pi-sharpen').onclick = sharpenLayer;
-        if ($('pi-grayscale')) $('pi-grayscale').onclick = grayscaleLayer;
-        if ($('pi-sepia'))    $('pi-sepia').onclick = filterSepia;
-        if ($('pi-emboss'))   $('pi-emboss').onclick = filterEmboss;
-        if ($('pi-edges'))    $('pi-edges').onclick = filterEdges;
-        if ($('pi-noise'))    $('pi-noise').onclick = filterNoise;
-        if ($('pi-pixelate')) $('pi-pixelate').onclick = filterPixelate;
-        if ($('pi-vignette')) $('pi-vignette').onclick = filterVignette;
-        if ($('pi-ripple'))   $('pi-ripple').onclick = filterRipple;
-        if ($('pi-puppet'))   $('pi-puppet').onclick = puppetBegin;
+        if ($('pi-invert')) $('pi-invert').onclick = () => onPixels(invertLayer);
+        if ($('pi-threshold')) $('pi-threshold').onclick = () => onPixels(thresholdLayer);
+        if ($('pi-posterize')) $('pi-posterize').onclick = () => onPixels(posterizeLayer);
+        if ($('pi-sharpen')) $('pi-sharpen').onclick = () => onPixels(sharpenLayer);
+        if ($('pi-grayscale')) $('pi-grayscale').onclick = () => onPixels(grayscaleLayer);
+        if ($('pi-sepia'))    $('pi-sepia').onclick = () => onPixels(filterSepia);
+        if ($('pi-emboss'))   $('pi-emboss').onclick = () => onPixels(filterEmboss);
+        if ($('pi-edges'))    $('pi-edges').onclick = () => onPixels(filterEdges);
+        if ($('pi-noise'))    $('pi-noise').onclick = () => onPixels(filterNoise);
+        if ($('pi-pixelate')) $('pi-pixelate').onclick = () => onPixels(filterPixelate);
+        if ($('pi-vignette')) $('pi-vignette').onclick = () => onPixels(filterVignette);
+        if ($('pi-ripple'))   $('pi-ripple').onclick = () => onPixels(filterRipple);
+        if ($('pi-puppet'))   $('pi-puppet').onclick = () => { if (pixelLayer()) puppetBegin(); };
 
-        $('ps-zoom-in').onclick = () => { zoom = Math.min(8, zoom * 1.25); sizeWrap(); };
-        $('ps-zoom-out').onclick = () => { zoom = Math.max(0.05, zoom / 1.25); sizeWrap(); };
+        $('ps-zoom-in').onclick = () => zoomTo(zoom * 1.25);
+        $('ps-zoom-out').onclick = () => zoomTo(zoom / 1.25);
         $('ps-zoom-fit').onclick = fitZoom;
+        $('ps-zoom-val').onclick = () => zoomTo(1);
 
         // files
         const fileIn = document.createElement('input');
         fileIn.type = 'file';
-        fileIn.accept = 'image/png,image/jpeg,image/jpg,image/bmp,image/gif,image/webp,.psd,image/vnd.adobe.photoshop,image/*';
+        fileIn.accept = 'image/png,image/jpeg,image/jpg,image/bmp,image/gif,image/webp,.psd,.svg,image/vnd.adobe.photoshop,image/*';
         fileIn.multiple = true;
         fileIn.style.display = 'none';
         document.body.appendChild(fileIn);
@@ -1047,17 +1040,11 @@
             e.preventDefault(); vp.classList.remove('drop-hot');
           }));
           vp.addEventListener('drop', e => {
-            const fs = [...(e.dataTransfer.files || [])].filter(f => /^image\//.test(f.type));
+            const fs = [...(e.dataTransfer.files || [])].filter(f => /^image\//.test(f.type) || /\.(psd|svg)$/i.test(f.name));
             if (fs.length) fs.forEach(placeImage);
             else banner('That file type isn\'t an image.');
           });
         }
-        document.addEventListener('paste', e => {
-          if ($('paint-app').style.display === 'none') return;
-          const items = [...(e.clipboardData.items || [])];
-          const img = items.find(i => /^image\//.test(i.type));
-          if (img) { placeImage(img.getAsFile()); banner('Pasted image as a new layer.'); }
-        });
         // Export: name + format. JPG has no alpha, so transparent areas are flattened
         // onto white rather than turning black, which is what the raw encoder would do.
         function exportFormat() {

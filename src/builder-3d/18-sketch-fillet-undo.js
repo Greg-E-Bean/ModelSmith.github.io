@@ -1,234 +1,201 @@
-      // ── Corner fillet: round the join between two straight segments ──────────
-      // Click near a corner; find the two segments meeting there, then replace the
-      // sharp vertex with a tangent arc of the chosen radius (like filleting the
-      // corner of a square). Both lines are trimmed back to their tangent points.
-      function filletCornerAt(clickPt) {
-        const radius = parseFloat(document.getElementById('sk-fillet-rad').value) || 5;
+      // ── Drawing on the sketch plane ─────────────────────────────────────────
+      const sketchSize = () => Math.max(0.05, parseFloat(document.getElementById('sk-fillet-rad').value) || 5);
+      // How many millimetres one screen pixel covers at the pointer.
+      function sketchPx() {
+        const p = pt3D(0, 0); const q = activeSketch.liveCursor ? pt3D(activeSketch.liveCursor.x, activeSketch.liveCursor.y) : p;
+        const d = Math.max(0.1, q.sub(camera.position).dot(camera.getWorldDirection(new THREE.Vector3())));
+        return 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / renderer.domElement.clientHeight;
+      }
+      function nearestSegment(pt) {
+        let best = -1, bd = pickPx(10, 20) * sketchPx();
+        activeSketch.segments.forEach((s, i) => { const d = distanceToSegment(pt, s.p1, s.p2); if (d < bd) { bd = d; best = i; } });
+        return best;
+      }
+      // The whole piece a segment belongs to: a line, or a curve up to its junctions.
+      function sketchPiece(i) {
+        const segs = activeSketch.segments; if (i < 0) return [];
+        if (!segs[i].c) return [i];
+        const g = sketchGraph(segs), out = new Set([i]), stack = [i];
+        while (stack.length) { const k = stack.pop(); g.ends[k].forEach(v => { if (g.at[v].length !== 2) return; g.at[v].forEach(j => { if (!out.has(j) && segs[j].c === segs[i].c) { out.add(j); stack.push(j); } }); }); }
+        return [...out];
+      }
+      function nearestCorner(pt) {
+        const g = sketchGraph(activeSketch.segments); let best = null, bd = pickPx(16, 28) * sketchPx();
+        g.pts.forEach((p, i) => { const d = p.distanceTo(pt); if (d < bd && isSketchNode(g, i)) { bd = d; best = p; } });
+        return best;
+      }
+      // A real corner or end, not just a facet inside a curve.
+      function isSketchNode(g, i) {
+        if (g.at[i].length !== 2) return true;
+        const [a, b] = g.at[i].map(k => activeSketch.segments[k].c);
+        return !(a && a === b);
+      }
 
-        // 1. Find the segment endpoint (vertex) nearest the click.
-        let bestVert = null, bestDist = 6.0; // click tolerance in mm
-        activeSketch.segments.forEach(seg => {
-          [seg.p1, seg.p2].forEach(v => {
-            const d = clickPt.distanceTo(v);
-            if (d < bestDist) { bestDist = d; bestVert = v; }
-          });
-        });
-        if (!bestVert) { banner("Click nearer a corner where two straight lines meet."); return; }
-
-        // 2. Collect straight segments that touch this vertex (within a small eps).
-        const eps = 0.05;
-        const touching = [];
-        activeSketch.segments.forEach((seg, idx) => {
-          if (seg.p1.distanceTo(bestVert) < eps) touching.push({ idx, seg, near: 'p1', far: seg.p2 });
-          else if (seg.p2.distanceTo(bestVert) < eps) touching.push({ idx, seg, near: 'p2', far: seg.p1 });
-        });
-        if (touching.length !== 2) {
-          banner(touching.length < 2 ? "Need two lines meeting at that corner." : "That corner has more than two lines — can't fillet it cleanly.");
-          return;
-        }
-
-        const A = touching[0], B = touching[1];
-        // Direction unit vectors pointing AWAY from the corner along each line.
-        const dirA = new THREE.Vector2(A.far.x - bestVert.x, A.far.y - bestVert.y);
-        const dirB = new THREE.Vector2(B.far.x - bestVert.x, B.far.y - bestVert.y);
-        const lenA = dirA.length(), lenB = dirB.length();
-        if (lenA < 1e-4 || lenB < 1e-4) { banner("Degenerate corner."); return; }
-        dirA.multiplyScalar(1/lenA); dirB.multiplyScalar(1/lenB);
-
-        // 3. Corner half-angle: cos(theta) = dirA·dirB.
-        let cosT = Math.max(-1, Math.min(1, dirA.x*dirB.x + dirA.y*dirB.y));
-        const theta = Math.acos(cosT);          // full interior angle between the lines
-        if (theta < 0.05 || theta > Math.PI - 0.05) {
-          banner("Those lines are nearly straight or overlapping — no corner to round.");
-          return;
-        }
-        // Setback distance from the corner to each tangent point.
-        const setback = radius / Math.tan(theta / 2);
-        if (setback > lenA - 1e-3 || setback > lenB - 1e-3) {
-          banner(`Radius too big for these lines (max ≈ ${(Math.min(lenA,lenB)*Math.tan(theta/2)).toFixed(1)} mm here).`);
-          return;
-        }
-
-        sketchSnapshot();
-
-        // 4. Tangent points on each line.
-        const tanA = new THREE.Vector2(bestVert.x + dirA.x*setback, bestVert.y + dirA.y*setback);
-        const tanB = new THREE.Vector2(bestVert.x + dirB.x*setback, bestVert.y + dirB.y*setback);
-
-        // 5. Arc centre: along the bisector, at distance radius/sin(theta/2) from corner.
-        const bis = new THREE.Vector2(dirA.x + dirB.x, dirA.y + dirB.y);
-        const bisLen = bis.length();
-        if (bisLen < 1e-6) { banner("Degenerate corner."); return; }
-        bis.multiplyScalar(1/bisLen);
-        const centreDist = radius / Math.sin(theta / 2);
-        const centre = new THREE.Vector2(bestVert.x + bis.x*centreDist, bestVert.y + bis.y*centreDist);
-
-        // 6. Trim the two original segments so they end at their tangent points.
-        if (A.near === 'p1') A.seg.p1.copy(tanA); else A.seg.p2.copy(tanA);
-        if (B.near === 'p1') B.seg.p1.copy(tanB); else B.seg.p2.copy(tanB);
-
-        // 7. Build the arc from tanA to tanB around centre (short way).
-        let a0 = Math.atan2(tanA.y - centre.y, tanA.x - centre.x);
-        let a1 = Math.atan2(tanB.y - centre.y, tanB.x - centre.x);
-        let sweep = a1 - a0;
-        while (sweep <= -Math.PI) sweep += Math.PI*2;
-        while (sweep >   Math.PI) sweep -= Math.PI*2;   // take the minor arc
-        const steps = Math.max(4, Math.ceil(Math.abs(sweep) / (Math.PI/24)));
-        let prev = tanA.clone();
-        for (let i = 1; i <= steps; i++) {
-          const a = a0 + sweep * (i/steps);
-          const p = new THREE.Vector2(centre.x + Math.cos(a)*radius, centre.y + Math.sin(a)*radius);
-          activeSketch.segments.push({ p1: prev.clone(), p2: p.clone() });
-          prev = p;
-        }
-
+      function filletCornerAt(pt) {
+        const v = nearestCorner(pt); if (!v) { banner('Tap a corner to round it.'); return; }
+        const c = sketchCorner(v, sketchSize());
+        if (!c) { banner('That isn\'t a corner between two lines.'); return; }
+        if (!c.fits) { banner(`${sketchSize()} mm is too big for that corner — try a smaller radius.`); return; }
+        sketchSnapshot(); c.apply(); renderSegments();
+        banner(`Corner rounded at ${sketchSize()} mm.`);
+      }
+      function roundAllCorners() {
+        const g = sketchGraph(activeSketch.segments), pts = g.pts.filter((p, i) => g.at[i].length === 2 && isSketchNode(g, i)).map(p => p.clone());
+        let done = 0, missed = 0; sketchSnapshot();
+        pts.forEach(p => { const c = sketchCorner(p, sketchSize()); if (!c) return; if (c.fits) { c.apply(); done++; } else missed++; });
+        if (!done) activeSketch.undoStack.pop();
         renderSegments();
-        banner(`Corner rounded — ${radius.toFixed(1)} mm radius.`);
+        banner(done ? `Rounded ${done} corner${done > 1 ? 's' : ''}${missed ? ` — ${missed} too tight for this radius` : ''}.` : missed ? 'That radius is too big for these corners.' : 'No corners to round yet.');
       }
 
       // ── Sketch-level undo (per drawn element) ─────────────────────────────
-      // Call sketchSnapshot() BEFORE an action that changes segments (drawing a
-      // line, rect, circle, arc, spline, or erasing). Undo/redo swap between the
-      // saved segment states so Ctrl+Z rolls back one drawn element at a time.
       function cloneSegments(segs) {
-        return segs.map(s => ({ p1: s.p1.clone(), p2: s.p2.clone() }));
+        return segs.map(s => { const n = { p1: s.p1.clone(), p2: s.p2.clone() }; if (s.c) n.c = s.c; return n; });
       }
       function sketchSnapshot() {
         activeSketch.undoStack.push(cloneSegments(activeSketch.segments));
         if (activeSketch.undoStack.length > 60) activeSketch.undoStack.shift();
         activeSketch.redoStack.length = 0;   // a new action clears the redo branch
       }
-      function sketchUndo() {
-        if (activeSketch.undoStack.length === 0) { banner("Nothing to undo in this sketch."); return; }
-        activeSketch.redoStack.push(cloneSegments(activeSketch.segments));
-        activeSketch.segments = activeSketch.undoStack.pop();
-        activeSketch.tempPoints = []; activeSketch.arcStage = 0;
-        renderSegments(); hideDimOverlay();
-        banner("Undo (sketch)");
+      function sketchStep(from, to, word) {
+        if (!from.length) { banner(`Nothing to ${word} in this sketch.`); return; }
+        to.push(cloneSegments(activeSketch.segments));
+        activeSketch.segments = from.pop();
+        resetSketchInput(); banner(word === 'undo' ? 'Undo (sketch)' : 'Redo (sketch)');
       }
-      function sketchRedo() {
-        if (activeSketch.redoStack.length === 0) { banner("Nothing to redo in this sketch."); return; }
-        activeSketch.undoStack.push(cloneSegments(activeSketch.segments));
-        activeSketch.segments = activeSketch.redoStack.pop();
-        activeSketch.tempPoints = []; activeSketch.arcStage = 0;
-        renderSegments(); hideDimOverlay();
-        banner("Redo (sketch)");
-      }
+      const sketchUndo = () => sketchStep(activeSketch.undoStack, activeSketch.redoStack, 'undo');
+      const sketchRedo = () => sketchStep(activeSketch.redoStack, activeSketch.undoStack, 'redo');
       function clearSketchHistory() {
         activeSketch.undoStack.length = 0;
         activeSketch.redoStack.length = 0;
       }
+      function resetSketchInput() {
+        activeSketch.tempPoints = []; activeSketch.arcStage = 0; activeSketch.drag = null; activeSketch.isSnapped = false;
+        renderSegments(); hideDimOverlay();
+      }
+      // Stop the line or curve being drawn. A curve is kept as drawn so far.
+      function finishSketchPath() {
+        const t = activeSketch.tempPoints;
+        if (activeSketch.tool === 'spline' && t.length >= 2) {
+          sketchSnapshot(); addSketchPath(smoothCurve(t), true); splitAllIntersections();
+        }
+        const was = t.length > 0; resetSketchInput();
+        return was;
+      }
+      function setSketchTool(tool) {
+        finishSketchPath();
+        activeSketch.tool = tool;
+        document.querySelectorAll('.bld-sketch-tool').forEach(b => b.classList.toggle('active', b.dataset.stool === tool));
+        const opt = document.getElementById('sk-round-opts'); if (opt) opt.style.display = tool === 'fillet' ? '' : 'none';
+        renderSegments();
+        banner(SKETCH_TIPS[tool] || '');
+      }
+      const SKETCH_TIPS = {
+        line: 'Line — tap each point. Tap the first point again to close the shape, or press Done.',
+        arc3: 'Arc — tap the start, then the end, then a point the arc should pass through.',
+        spline: 'Curve — tap points along the way, then double-tap or press Done.',
+        rect: 'Rectangle — tap one corner, then the opposite one.',
+        circle: 'Circle — tap the centre, then the edge.',
+        fillet: 'Round corner — set the radius, then tap a corner.',
+        move: 'Move — drag a point, or drag a line or curve to shift it.',
+        erase: 'Trim — tap a line or curve to remove it, up to where it meets another.'
+      };
 
       function handleSketchDown() {
-        let pt = getSketchPt2D(); if(!pt) return;
-        const tool = activeSketch.tool;
+        let pt = getSketchPt2D(); if (!pt) return;
+        activeSketch.liveCursor = pt.clone();
+        const tool = activeSketch.tool, tmp = activeSketch.tempPoints;
+        if (!tool) { banner('Choose a drawing tool first.'); return; }
 
         if (tool === 'erase') {
-          let bestIdx = -1, minDist = 3.0;
-          activeSketch.segments.forEach((seg, idx) => {
-            let d = distanceToSegment(pt, seg.p1, seg.p2);
-            if (d < minDist) { minDist = d; bestIdx = idx; }
-          });
-          if (bestIdx !== -1) {
-            sketchSnapshot();
-            activeSketch.segments.splice(bestIdx, 1);
-            renderSegments(); banner("Segment erased.");
-          }
-          return;
+          const piece = new Set(sketchPiece(nearestSegment(pt)));
+          if (!piece.size) return;
+          sketchSnapshot();
+          activeSketch.segments = activeSketch.segments.filter((_, i) => !piece.has(i));
+          renderSegments(); return;
         }
+        if (tool === 'fillet') { filletCornerAt(pt); return; }
+        if (tool === 'move') { startSketchDrag(pt); return; }
 
-        if (tool === 'fillet') {
-          filletCornerAt(pt);
-          return;
-        }
-
-        pt = snapPoint(pt);
-
-        if (tool === 'arc3') {
-          if (activeSketch.arcStage === 0) {
-            activeSketch.tempPoints = [pt.clone()];
-            activeSketch.arcStage = 1;
-            banner("Arc Stage 1: Point 1 fixed. Click destination endpoint.");
-          } 
-          else if (activeSketch.arcStage === 1) {
-            activeSketch.tempPoints.push(pt.clone());
-            activeSketch.arcStage = 2;
-            banner("Arc Stage 2: Target fixed. Move mouse to bend curve geometry, then click to bake.");
-          } 
-          else if (activeSketch.arcStage === 2) {
-            let pStart = activeSketch.tempPoints[0];
-            let pEnd = activeSketch.tempPoints[1];
-            let pCtrl = pt.clone();
-            
-            sketchSnapshot();
-            let cv = new THREE.QuadraticBezierCurve(pStart, pCtrl, pEnd);
-            let pts = cv.getPoints(24);
-            for(let i=0; i<pts.length-1; i++) injectRawSegment(pts[i], pts[i+1]);
-            
-            splitAllIntersections();
-            
-            activeSketch.tempPoints = [pEnd.clone()];
-            activeSketch.arcStage = 1; 
-            banner("Arc profile successfully generated.");
+        pt = constrainSketchPt(snapPoint(pt));
+        if (tool === 'line') {
+          if (!tmp.length) { activeSketch.tempPoints = [pt]; activeSketch.pathStart = pt.clone(); focusDimEntry(); }
+          else {
+            const last = tmp[tmp.length - 1];
+            if (last.distanceTo(pt) < 1e-3) { finishSketchPath(); return; }   // second tap of a double-tap
+            sketchSnapshot(); injectRawSegment(last, pt); splitAllIntersections();
+            if (pt.distanceTo(activeSketch.pathStart) < 1e-3) { resetSketchInput(); banner('Shape closed.'); return; }
+            activeSketch.tempPoints = [pt]; focusDimEntry();
           }
-          renderSegments(pt);
-          return;
-        }
-
-        if (tool === 'line' || tool === 'spline') {
-          activeSketch.tempPoints.push(pt);
-          if (tool === 'line' && activeSketch.tempPoints.length >= 2) {
-            let len = activeSketch.tempPoints.length;
-            sketchSnapshot();
-            injectRawSegment(activeSketch.tempPoints[len-2], activeSketch.tempPoints[len-1]);
-            activeSketch.tempPoints = [activeSketch.tempPoints[len-1]];
-            splitAllIntersections();
+        } else if (tool === 'spline') {
+          if (tmp.length && tmp[tmp.length - 1].distanceTo(pt) < 1e-3) { finishSketchPath(); return; }
+          tmp.push(pt);
+          if (tmp.length > 3 && pt.distanceTo(tmp[0]) < 1e-3) { finishSketchPath(); banner('Curve closed.'); return; }
+        } else if (tool === 'arc3') {
+          if (tmp.length && tmp[tmp.length - 1].distanceTo(pt) < 1e-3) return;
+          tmp.push(pt); activeSketch.arcStage = tmp.length;
+          if (tmp.length === 3) {
+            sketchSnapshot(); addSketchPath(arcThrough(tmp[0], tmp[2], tmp[1]).pts, true); splitAllIntersections();
+            activeSketch.tempPoints = []; activeSketch.arcStage = 0; hideDimOverlay();
           }
-          if (tool === 'line' && activeSketch.tempPoints.length === 1) focusDimEntry();
-        } 
-        else if (tool === 'rect') {
-          // Second corner: apply aspect-lock (square) if Shift is held or the toggle is on.
-          if (activeSketch.tempPoints.length === 1 && (shiftHeld || aspectLock3D)) {
-            pt = squareSketchPt(activeSketch.tempPoints[0], pt);
-          }
-          activeSketch.tempPoints.push(pt);
-          if (activeSketch.tempPoints.length === 1) { focusDimEntry(); }
-          else if (activeSketch.tempPoints.length === 2) {
-            buildRect(activeSketch.tempPoints[0], activeSketch.tempPoints[1]);
-            activeSketch.tempPoints = [];
-            hideDimOverlay();
-          }
-        } 
-        else if (tool === 'circle') {
-          activeSketch.tempPoints.push(pt);
-          if (activeSketch.tempPoints.length === 1) { focusDimEntry(); }
-          else if (activeSketch.tempPoints.length === 2) {
-            buildCircle(activeSketch.tempPoints[0], activeSketch.tempPoints[0].distanceTo(activeSketch.tempPoints[1]));
-            activeSketch.tempPoints = [];
-            hideDimOverlay();
+        } else if (tool === 'rect' || tool === 'circle') {
+          if (!tmp.length) { tmp.push(pt); focusDimEntry(); }
+          else {
+            tool === 'rect' ? buildRect(tmp[0], pt) : buildCircle(tmp[0], tmp[0].distanceTo(pt));
+            activeSketch.tempPoints = []; hideDimOverlay();
           }
         }
         renderSegments(pt);
       }
+      function constrainSketchPt(pt) {
+        return activeSketch.tool === 'rect' && activeSketch.tempPoints.length === 1 && (shiftHeld || aspectLock3D) ? squareSketchPt(activeSketch.tempPoints[0], pt) : pt;
+      }
+
+      // Drag a point (and whatever joins it), or a whole line or curve.
+      function startSketchDrag(pt) {
+        const segs = activeSketch.segments, v = nearestCorner(pt), eps = 0.006;
+        const ends = [];
+        if (v) {
+          segs.forEach((s, i) => ['p1', 'p2'].forEach(k => { if (s[k].distanceTo(v) < eps) ends.push(s.c ? { curve: sketchPiece(i), k: [i, k] } : { i, k }); }));
+        } else {
+          const i = nearestSegment(pt); if (i < 0) return;
+          const pts = []; sketchPiece(i).forEach(j => pts.push(segs[j].p1, segs[j].p2));
+          segs.forEach((s, j) => ['p1', 'p2'].forEach(k => { if (pts.some(p => p.distanceTo(s[k]) < eps)) ends.push({ i: j, k }); }));
+        }
+        activeSketch.drag = { from: (v || pt).clone(), orig: cloneSegments(segs), ends, moved: false, point: !!v };
+      }
+      function moveSketchDrag(pt) {
+        const d = activeSketch.drag;
+        if (!d.moved) { if (pt.distanceTo(d.from) < 2 * sketchPx()) return; sketchSnapshot(); d.moved = true; }
+        const by = pt.clone().sub(d.from), segs = cloneSegments(d.orig);
+        d.ends.forEach(e => {
+          if (!e.curve) { segs[e.i][e.k].add(by); return; }
+          // the end of a curve: turn and stretch it about its other end
+          const all = []; e.curve.forEach(j => all.push(d.orig[j].p1, d.orig[j].p2));
+          const other = all.reduce((m, p) => p.distanceTo(d.from) > m.distanceTo(d.from) ? p : m), g = sketchGraph(e.curve.map(j => d.orig[j]));
+          const tip = g.pts.filter((p, i) => g.at[i].length === 1 && p.distanceTo(d.from) > 0.01)[0] || other;
+          const a = d.from.clone().sub(tip), b = pt.clone().sub(tip), L = a.lengthSq() || 1, re = a.dot(b) / L, im = (a.x * b.y - a.y * b.x) / L;
+          e.curve.forEach(j => ['p1', 'p2'].forEach(k => { const q = d.orig[j][k].clone().sub(tip); segs[j][k].set(tip.x + q.x * re - q.y * im, tip.y + q.x * im + q.y * re); }));
+        });
+        activeSketch.segments = segs;
+      }
+      function handleSketchUp() {
+        const d = activeSketch.drag; if (!d) return;
+        activeSketch.drag = null;
+        if (d.moved) { splitAllIntersections(); }
+        renderSegments();
+      }
 
       // Reusable geometry builders (shared by drag-to-size and typed entry).
-      function buildRect(corner, opposite) {
+      function buildRect(n0, n1) {
+        if (Math.abs(n0.x - n1.x) < 1e-3 || Math.abs(n0.y - n1.y) < 1e-3) return;
         sketchSnapshot();
-        const n0 = corner, n1 = opposite;
-        const tr = new THREE.Vector2(n1.x, n0.y), bl = new THREE.Vector2(n0.x, n1.y);
-        injectRawSegment(n0, tr); injectRawSegment(tr, n1); injectRawSegment(n1, bl); injectRawSegment(bl, n0);
+        addSketchPath([n0, new THREE.Vector2(n1.x, n0.y), n1, new THREE.Vector2(n0.x, n1.y), n0]);
         splitAllIntersections();
       }
       function buildCircle(center, radius) {
         if (radius < 1e-3) return;
-        sketchSnapshot();
-        const steps = 48; let lastPt = new THREE.Vector2(center.x + radius, center.y);
-        for (let i = 1; i <= steps; i++) {
-          const ang = (i / steps) * Math.PI * 2;
-          const nextPt = new THREE.Vector2(center.x + Math.cos(ang)*radius, center.y + Math.sin(ang)*radius);
-          injectRawSegment(lastPt, nextPt); lastPt = nextPt;
-        }
-        splitAllIntersections();
+        sketchSnapshot(); addSketchPath(circlePoints(center, radius), true); splitAllIntersections();
       }
 
       // Force a sketch point to make a square relative to the anchor (equal |dx|,|dy|),
@@ -239,12 +206,11 @@
         return new THREE.Vector2(anchor.x + Math.sign(dx || 1) * s, anchor.y + Math.sign(dy || 1) * s);
       }
       function handleSketchMove() {
-        let pt = getSketchPt2D(); if(!pt) return;
-        pt = snapPoint(pt);
-        // Aspect-lock: while drawing a rectangle with Shift (or the toggle), keep it square.
-        if (activeSketch.tool === 'rect' && activeSketch.tempPoints.length === 1 && (shiftHeld || aspectLock3D)) {
-          pt = squareSketchPt(activeSketch.tempPoints[0], pt);
-        }
+        let pt = getSketchPt2D(); if (!pt) return;
+        activeSketch.liveCursor = pt.clone();
+        if (activeSketch.drag) { moveSketchDrag(activeSketch.drag.point ? snapPoint(pt, true) : pt); renderSegments(pt); return; }
+        if (!activeSketch.tool) return;
+        if (!['erase', 'move', 'fillet'].includes(activeSketch.tool)) pt = constrainSketchPt(snapPoint(pt));
         renderSegments(pt);
         updateDimOverlay(pt);
       }
@@ -265,7 +231,7 @@
         const drawingLine   = (tool === 'line'   && started);
         const drawingCircle = (tool === 'circle' && started);
         const drawingRect   = (tool === 'rect'   && started);
-        const drawingArc    = (tool === 'arc3'   && activeSketch.arcStage === 1);
+        const drawingArc    = (tool === 'arc3'   && started);
 
         if (!(drawingLine || drawingCircle || drawingRect || drawingArc)) { box.classList.remove('show'); setViewBadgeSketch(null); return; }
 
@@ -290,13 +256,14 @@
           if (document.activeElement !== input) input.value = r.toFixed(1);
           setViewBadgeSketch(`r ${r.toFixed(1)} mm · ⌀ ${(r*2).toFixed(1)} mm`);
         } else {
-          lead.textContent = drawingArc ? 'Radius' : 'Len';
-          const from = drawingArc ? anchor : activeSketch.tempPoints[activeSketch.tempPoints.length - 1];
-          const len = from.distanceTo(cursor);
+          const arc = drawingArc && activeSketch.tempPoints.length === 2 ? arcThrough(anchor, cursor, activeSketch.tempPoints[1]) : null;
+          lead.textContent = arc ? 'Radius' : 'Length';
+          const from = activeSketch.tempPoints[activeSketch.tempPoints.length - 1];
+          const len = arc ? arc.r : from.distanceTo(cursor);
           if (document.activeElement !== input) input.value = len.toFixed(1);
           // For a running polyline, also show the total length drawn so far.
           if (drawingArc) {
-            setViewBadgeSketch(`r ${len.toFixed(1)} mm`);
+            setViewBadgeSketch(arc ? (isFinite(len) ? `r ${len.toFixed(1)} mm` : 'straight') : `${len.toFixed(1)} mm`);
           } else {
             const total = sketchPathLength() + len;
             setViewBadgeSketch(activeSketch.tempPoints.length > 1
@@ -360,6 +327,18 @@
         const anchor = activeSketch.tempPoints[0];
         const cursor = activeSketch.liveCursor || getSketchPt2D() || new THREE.Vector2(anchor.x + 1, anchor.y);
 
+        if (tool === 'arc3') {                     // typed radius (or the straight-line length first)
+          const val = parseFloat(input.value), t = activeSketch.tempPoints; if (isNaN(val) || val <= 0) return;
+          if (t.length === 1) { const d = cursor.clone().sub(t[0]); t.push(t[0].clone().addScaledVector(d.length() < 1e-6 ? new THREE.Vector2(1, 0) : d.normalize(), val)); activeSketch.arcStage = 2; renderSegments(cursor); focusDimEntry(); return; }
+          const half = t[0].distanceTo(t[1]) / 2;
+          if (val < half) { banner(`The radius has to be at least ${half.toFixed(1)} mm to reach both ends.`); return; }
+          const mid = t[0].clone().add(t[1]).multiplyScalar(0.5), d = t[1].clone().sub(t[0]).normalize(), n = new THREE.Vector2(-d.y, d.x);
+          if (cursor.clone().sub(mid).dot(n) < 0) n.negate();
+          const far = cursor.distanceTo(mid) > val, rise = far ? val + Math.sqrt(val * val - half * half) : val - Math.sqrt(val * val - half * half);
+          sketchSnapshot(); addSketchPath(arcThrough(t[0], mid.addScaledVector(n, rise), t[1]).pts, true); splitAllIntersections();
+          resetSketchInput(); banner(`Arc: radius ${val.toFixed(1)} mm`);
+          return;
+        }
         if (tool === 'line') {
           const val = parseFloat(input.value);
           if (isNaN(val) || val <= 0) return;
@@ -405,152 +384,114 @@
         return p.distanceTo(new THREE.Vector2(a.x + l * (b.x - a.x), a.y + l * (b.y - a.y)));
       }
 
+      // Draw the sketch: closed areas are tinted, loose ends are flagged, and the
+      // piece under the pointer lights up for Trim and Move.
       function renderSegments(cursor = null) {
-        while(activeSketch.visualizerGroup.children.length > 0) { activeSketch.visualizerGroup.remove(activeSketch.visualizerGroup.children[0]); }
-        
-        const matLine = new THREE.LineBasicMaterial({ color: 0x2dd4a0, linewidth: 2, depthTest: false });
-        const matTemp = new THREE.LineBasicMaterial({ color: 0xa8ff78, linewidth: 1, transparent: true, opacity: 0.6, depthTest: false });
-        const nodeGeo = new THREE.CircleGeometry(0.35, 16);
-        const matNode = new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false });
-
-        activeSketch.segments.forEach(seg => {
-          let geo = new THREE.BufferGeometry().setFromPoints([pt3D(seg.p1.x, seg.p1.y), pt3D(seg.p2.x, seg.p2.y)]);
-          activeSketch.visualizerGroup.add(new THREE.Line(geo, matLine));
-          let n1 = new THREE.Mesh(nodeGeo, matNode); n1.position.copy(pt3D(seg.p1.x, seg.p1.y)); activeSketch.visualizerGroup.add(n1);
-          let n2 = new THREE.Mesh(nodeGeo, matNode); n2.position.copy(pt3D(seg.p2.x, seg.p2.y)); activeSketch.visualizerGroup.add(n2);
-        });
-
-        if (cursor) {
-          let cColor = activeSketch.isSnapped ? 0xff0055 : 0x3d8ef5;
-          let cSize = activeSketch.isSnapped ? 0.7 : 0.4;
-          let cursorIndicator = new THREE.Mesh(new THREE.CircleGeometry(cSize, 16), new THREE.MeshBasicMaterial({ color: cColor, depthTest: false }));
-          cursorIndicator.position.copy(pt3D(cursor.x, cursor.y));
-          activeSketch.visualizerGroup.add(cursorIndicator);
-        }
-
-        if (cursor && activeSketch.tempPoints.length > 0) {
-          let last = activeSketch.tempPoints[activeSketch.tempPoints.length - 1];
-          let tool = activeSketch.tool;
-          let tPts = [];
-
-          if (tool === 'line') { tPts = [pt3D(last.x, last.y), pt3D(cursor.x, cursor.y)]; } 
-          else if (tool === 'rect') {
-            let n0 = activeSketch.tempPoints[0];
-            tPts = [pt3D(n0.x, n0.y), pt3D(cursor.x, n0.y), pt3D(cursor.x, cursor.y), pt3D(n0.x, cursor.y), pt3D(n0.x, n0.y)];
-          } 
-          else if (tool === 'circle') {
-            let n0 = activeSketch.tempPoints[0]; let r = n0.distanceTo(cursor);
-            for(let i=0; i<=32; i++) { let a=(i/32)*Math.PI*2; tPts.push(pt3D(n0.x+Math.cos(a)*r, n0.y+Math.sin(a)*r)); }
-          } 
-          else if (tool === 'arc3') {
-            if (activeSketch.arcStage === 1) { 
-              tPts = [pt3D(activeSketch.tempPoints[0].x, activeSketch.tempPoints[0].y), pt3D(cursor.x, cursor.y)]; 
-            } 
-            else if (activeSketch.arcStage === 2) {
-              let pA = activeSketch.tempPoints[0];
-              let pB = activeSketch.tempPoints[1];
-              let pC = cursor;
-              
-              let cv = new THREE.QuadraticBezierCurve(pA, pC, pB);
-              cv.getPoints(30).forEach(p => tPts.push(pt3D(p.x, p.y)));
-            }
-          }
-          else if (tool === 'spline') {
-            let arr = [...activeSketch.tempPoints, cursor];
-            if(arr.length >= 2) {
-              let cv = new THREE.SplineCurve(arr);
-              cv.getPoints(40).forEach(p => tPts.push(pt3D(p.x, p.y)));
-            }
-          }
-
-          if (tPts.length > 0) activeSketch.visualizerGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(tPts), matTemp));
-        }
-      }
-
-      function extractClosedShapes() {
-        let loops = [];
-        let segments = activeSketch.segments.map(s => ({ p1: s.p1.clone(), p2: s.p2.clone(), used: false }));
-        
-        const getConnectedSegment = (pt) => {
-          for (let s of segments) {
-            if (s.used) continue;
-            if (pt.distanceTo(s.p1) < 1e-2) { s.used = true; return { nextPt: s.p2, seg: s }; }
-            if (pt.distanceTo(s.p2) < 1e-2) { s.used = true; return { nextPt: s.p1, seg: s }; }
-          }
-          return null;
+        const g = activeSketch.visualizerGroup, tool = activeSketch.tool, segs = activeSketch.segments; emptyGroup(g);
+        if (window.invalidate3D) window.invalidate3D();
+        const px = sketchPx(), w3 = (p) => pt3D(p.x, p.y);
+        const flat = (pts, o) => { const a = []; for (let i = 0; i + 1 < pts.length; i++) { const p = w3(pts[i]), q = w3(pts[i + 1]); a.push(p.x, p.y, p.z, q.x, q.y, q.z); } if (a.length) g.add(fatLines(a, Object.assign({ onTop: true }, o))); };
+        const many = (list, o) => { const a = []; list.forEach(s => { const p = w3(s.p1), q = w3(s.p2); a.push(p.x, p.y, p.z, q.x, q.y, q.z); }); if (a.length) g.add(fatLines(a, Object.assign({ onTop: true }, o))); };
+        const basis = new THREE.Matrix4().makeBasis(activeSketch.u, activeSketch.v, activeSketch.n);
+        const dot = (p, sizePx, color, sides) => {
+          const m = new THREE.Mesh(new THREE.CircleGeometry(sizePx * px, sides || 20, sides === 4 ? Math.PI / 4 : sides === 3 ? Math.PI / 2 : 0), new THREE.MeshBasicMaterial({ color, depthTest: false, side: THREE.DoubleSide, transparent: true }));
+          m.userData.ownMaterial = true; m.quaternion.setFromRotationMatrix(basis); m.position.copy(w3(p)); m.renderOrder = 998; m.raycast = () => {}; g.add(m);
         };
 
-        for (let i = 0; i < segments.length; i++) {
-          if (segments[i].used) continue;
-          let currentLoop = [segments[i].p1];
-          segments[i].used = true;
-          let next = segments[i].p2;
-          let active = true; let closed = false;
+        const info = segs.length < 6000 ? sketchRegions(segs) : { shapes: [], openEnds: [], holes: 0 };
+        activeSketch.closed = info.shapes.length;
+        info.shapes.forEach(sh => {
+          const m = new THREE.Mesh(new THREE.ShapeGeometry(sh), new THREE.MeshBasicMaterial({ color: 0x2dd4a0, transparent: true, opacity: .16, depthTest: false, side: THREE.DoubleSide }));
+          m.userData.ownMaterial = true; m.quaternion.setFromRotationMatrix(basis); m.position.copy(activeSketch.origin); m.renderOrder = 985; m.raycast = () => {}; g.add(m);
+        });
+        const hot = new Set(cursor && !activeSketch.drag && (tool === 'erase' || (tool === 'move' && !nearestCorner(cursor))) ? sketchPiece(nearestSegment(cursor)) : []);
+        many(segs.filter((_, i) => !hot.has(i)), { color: 0x35e0ab, width: 2.8 });
+        many(segs.filter((_, i) => hot.has(i)), { color: tool === 'erase' ? 0xff5d5d : 0xffd166, width: 4.2, order: 995 });
+        const graph = sketchGraph(segs);
+        graph.pts.forEach((p, i) => { if (graph.at[i].length !== 1 && isSketchNode(graph, i)) dot(p, 3.2, 0xffffff); });
+        info.openEnds.forEach(p => { dot(p, 5.5, 0xff8a2b); dot(p, 2.4, 0x14181e); });
 
-          while (active) {
-            currentLoop.push(next);
-            let edge = getConnectedSegment(next);
-            if (edge) {
-              next = edge.nextPt;
-              if (next.distanceTo(currentLoop[0]) < 1e-2) { closed = true; active = false; }
-            } else active = false;
-          }
+        const st = document.getElementById('t3-sketch-info');
+        if (st) st.textContent = !segs.length ? 'Draw a closed shape' : info.openEnds.length ? `${info.openEnds.length} loose end${info.openEnds.length > 1 ? 's' : ''} (orange)` : info.shapes.length ? `${info.shapes.length} closed shape${info.shapes.length > 1 ? 's' : ''}${info.holes ? `, ${info.holes} hole${info.holes > 1 ? 's' : ''}` : ''}` : '';
+        const fin = document.getElementById('t3-sketch-finish'); if (fin) fin.disabled = !info.shapes.length;
+        const done = document.getElementById('t3-sketch-done'); if (done) done.style.display = activeSketch.tempPoints.length ? '' : 'none';
+        if (!cursor) return;
 
-          if (closed && currentLoop.length >= 3) {
-            let shape = new THREE.Shape();
-            shape.moveTo(currentLoop[0].x, currentLoop[0].y);
-            for (let k = 1; k < currentLoop.length; k++) { shape.lineTo(currentLoop[k].x, currentLoop[k].y); }
-            loops.push(shape);
-          }
+        const t = activeSketch.tempPoints, o = { color: 0xd6ff8a, width: 2.2, opacity: .95, order: 994 };
+        if (tool === 'fillet') {
+          const v = nearestCorner(cursor), c = v && sketchCorner(v, sketchSize());
+          if (c && c.fits) flat(c.arc, { color: 0xffd166, width: 3.6 }); else if (c) dot(v, 7, 0xff5d5d);
+          return;
         }
-        return loops;
+        if (tool === 'move') { const v = nearestCorner(cursor); if (v) dot(v, 7, 0xffd166); return; }
+        if (tool === 'erase') return;
+        if (t.length) {
+          const last = t[t.length - 1];
+          if (activeSketch.guide) flat([activeSketch.guide.from, cursor.clone().addScaledVector(activeSketch.guide.dir, 60 * px)], { color: 0x5aa9ff, width: 1.2, opacity: .7 });
+          if (tool === 'line') flat([last, cursor], o);
+          else if (tool === 'rect') flat([t[0], new THREE.Vector2(cursor.x, t[0].y), cursor, new THREE.Vector2(t[0].x, cursor.y), t[0]], o);
+          else if (tool === 'circle') flat(circlePoints(t[0], Math.max(1e-3, t[0].distanceTo(cursor))), o);
+          else if (tool === 'arc3') flat(t.length === 2 ? arcThrough(t[0], cursor, t[1]).pts : [t[0], cursor], o);
+          else if (tool === 'spline') flat(smoothCurve([...t, cursor]), o);
+          t.forEach(p => dot(p, 4, 0xd6ff8a));
+        }
+        // the marker's shape says what it has snapped to
+        const k = activeSketch.isSnapped && activeSketch.snapKind;
+        dot(cursor, k ? 6 : 3.5, k ? 0xff4d8d : 0x5aa9ff, k === 'end' ? 4 : k === 'middle' ? 3 : 20);
+      }
+
+      function extractClosedShapes() { return sketchRegions(activeSketch.segments).shapes; }
+
+      // The on-screen form of a baked sketch: a translucent face and outline per
+      // closed loop. Used when baking, and when a saved scene is reopened.
+      function buildSketchGroup(data) {
+        const group = new THREE.Group();
+        data.shapes.forEach(shape => {
+          const face = new THREE.ShapeGeometry(shape);
+          face.applyMatrix4(data.projectionMatrix);
+          group.add(
+            new THREE.Mesh(face, new THREE.MeshStandardMaterial({ color: 0xa8ff78, roughness: 0.4, side: THREE.DoubleSide, transparent: true, opacity: 0.3 })),
+            new THREE.LineSegments(new THREE.EdgesGeometry(face), new THREE.LineBasicMaterial({ color: 0x2dd4a0 })));
+        });
+        group.userData = data;
+        // Put the group's origin on the shape (not the plane centre) so the
+        // move/scale/rotate gizmo appears on the geometry.
+        recenterSketchGroup(group);
+        return group;
       }
 
       function bakeSketch() {
+        finishSketchPath();
         let loops = extractClosedShapes();
-        if (loops.length === 0) return banner("⚠️ Extrusion Guard: No airtight loop discovered.");
+        if (loops.length === 0) return banner('There\'s no closed shape yet — join up the ends marked in orange.');
 
         sketchLayerCount++;
-        let bakeGroup = new THREE.Group();
-        
         const tf = new THREE.Matrix4().makeBasis(activeSketch.u, activeSketch.v, activeSketch.n).setPosition(activeSketch.origin);
 
-        loops.forEach(ts => {
-          let sGeo = new THREE.ShapeGeometry(ts);
-          sGeo.applyMatrix4(tf); 
-          
-          let m = new THREE.Mesh(sGeo, new THREE.MeshStandardMaterial({color:0xa8ff78, roughness: 0.4, side:THREE.DoubleSide, transparent:true, opacity:0.3}));
-          let eGeo = new THREE.EdgesGeometry(sGeo);
-          let l = new THREE.LineSegments(eGeo, new THREE.LineBasicMaterial({color:0x2dd4a0}));
-          bakeGroup.add(m); bakeGroup.add(l);
-        });
-
-        bakeGroup.userData = {
+        const bakeGroup = buildSketchGroup({
           isSketch: true,
           shapes: loops,
           projectionMatrix: tf.clone(),
           // Everything needed to re-open this sketch for editing later:
-          segments: activeSketch.segments.map(s => ({ p1: s.p1.clone(), p2: s.p2.clone() })),
+          segments: cloneSegments(activeSketch.segments),
           planeOrigin: activeSketch.origin.clone(),
           planeU: activeSketch.u.clone(),
           planeV: activeSketch.v.clone(),
           planeN: activeSketch.n.clone()
-        };
+        });
         bakeGroup.name = `Sketch Layer ${sketchLayerCount}`;
-
-        // Put the group's origin on the shape (not the plane centre) so the
-        // move/scale/rotate gizmo appears on the geometry.
-        recenterSketchGroup(bakeGroup);
-
         scene.add(bakeGroup); objects.push(bakeGroup);
         activeSketch.gridVisual.visible = false;
-        while(activeSketch.visualizerGroup.children.length>0) activeSketch.visualizerGroup.remove(activeSketch.visualizerGroup.children[0]);
+        emptyGroup(activeSketch.visualizerGroup);
         document.getElementById('sketch-tools').style.display = 'none';
         currentMode = 'select';
         activeSketch.arcStage = 0;
         
-        saveHistory(); updateStatus();
-        banner(`Baked ${loops.length} profiles cleanly to absolute World Space.`);
+        activeSketch.segments = [];
+        saveHistory('Finished sketch'); updateStatus();
+        // Pulling it into a solid is nearly always the next step.
+        setActiveTool('pushpull'); selectOnly(bakeGroup); updateStatus(); updateFloatingHUD();
+        banner('Sketch finished. Set a distance and press Apply to make it solid.');
       }
 
       // Reopen a previously baked sketch layer for editing: restore its plane and
@@ -575,9 +516,10 @@
         activeSketch.gridVisual.visible = true;
 
         // Restore the segments to edit.
-        activeSketch.segments = grp.userData.segments.map(s => ({ p1: s.p1.clone(), p2: s.p2.clone() }));
+        activeSketch.segments = cloneSegments(grp.userData.segments);
         activeSketch.tempPoints = []; activeSketch.arcStage = 0; activeSketch.tool = null;
         clearSketchHistory();
+        document.getElementById('floating-hud').style.display = 'flex';
 
         // Remove the old baked layer (the edit replaces it on re-bake).
         detachGroupPivot && detachGroupPivot();
@@ -588,8 +530,8 @@
         currentMode = 'sketching';
         transformControl.detach();
         document.getElementById('sketch-tools').style.display = 'block';
-        renderSegments();
         saveHistory(); updateStatus();
-        banner("Editing sketch — adjust it, then Bake closed loops again.");
+        setSketchTool('move');
+        banner('Editing the sketch — drag points to adjust it, then press Finish.');
       }
 

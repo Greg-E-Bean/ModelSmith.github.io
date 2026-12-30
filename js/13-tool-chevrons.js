@@ -88,6 +88,7 @@
         mirror('t3-paint-opacity', 'paint-opacity', v => Math.round(+v) + '%', 't3-paint-opacity-val');
         mirror('t3-slice-off',  'slice-off',  v => (+v).toFixed(1) + ' mm', 't3-slice-off-val');
         mirror('t3-fillet-rad', 'bld-fillet-rad', v => (+v).toFixed(1) + ' mm', 't3-fillet-rad-val');
+        mirror('t3-pp-dist', 'bld-exh', v => Math.round(+v) + ' mm', 't3-pp-dist-val');
         const col = document.getElementById('t3-paint-color'), pcol = document.getElementById('paint-color');
         if (col && pcol) {
           col.value = pcol.value;
@@ -95,7 +96,10 @@
         }
         const relay = (a, bId) => { const h = document.getElementById(a); if (h) h.onclick = () => clickId(bId); };
         relay('t3-slice-run', 'bld-slice-run');
+        relay('t3-pp-run', 'bld-extrude-btn');
         relay('t3-fillet-run', 'bld-fillet-run');
+        relay('t3-fillet-all', 'bld-fillet-all');
+        relay('t3-fillet-clear', 'bld-fillet-clear');
 
         // Show the group matching the active tool. Watching the rail's own
         // highlight means this works no matter how the tool was chosen.
@@ -115,7 +119,7 @@
           // a tool has options but nothing is selected, show it anyway so the
           // options are reachable.
           const bar = document.getElementById('floating-hud');
-          if (bar && any && bar.style.display === 'none') bar.style.display = 'flex';
+          if (bar && any && t !== 'sketch' && bar.style.display === 'none') bar.style.display = 'flex';
         }
         const rail = document.getElementById('tool-rail');
         if (rail) {

@@ -68,16 +68,16 @@
 
       let pushDir = 'pull';   // 'pull' = extrude along +normal, 'push' = along -normal
 
-      // Solid-fillet edge selection state
+      // Edge rounding (see 07 and 09)
       let filletState = {
-        mesh: null,          // the mesh whose edges we're picking
-        edges: [],           // detected feature edges [{a:Vec3, b:Vec3, faceN1, faceN2, key}]
-        picked: new Set(),   // indices into edges[] that are selected
-        hovered: -1,         // index of edge under the cursor
-        lineGroup: null,     // THREE.Group holding highlight lines
-        highlightMat: null,
-        pickMat: null,
-        hoverMat: null
+        mesh: null, topo: null,   // the solid being worked on and its analysed edges
+        edges: [],                // = topo.edges
+        picked: new Set(),        // indices into edges[]
+        hovered: -1, hoverSet: null,
+        profile: 'round',         // or 'chamfer'
+        max: 0,                   // largest size that fits the picks
+        preview: null,            // { mesh, of, geo, key } while a result is being shown
+        lineGroup: null
       };
 
       let paintMode = 'brush';        // 'brush' = freehand radius paint, 'face' = flood one face, 'object' = whole mesh
@@ -114,12 +114,12 @@
         THREE.Euler.DefaultOrder = 'ZYX';
 
         const container = document.getElementById('bld-viewport');
-        scene = new THREE.Scene(); scene.background = new THREE.Color(0x0d0f12);
+        scene = new THREE.Scene(); scene.background = new THREE.Color(0x1f1c1a);
         // Soft vertical backdrop (lighter at the horizon) instead of a flat void.
         try {
           const bgc = document.createElement('canvas'); bgc.width = 4; bgc.height = 256;
           const bx = bgc.getContext('2d'); const gr = bx.createLinearGradient(0, 0, 0, 256);
-          gr.addColorStop(0, '#0a0c10'); gr.addColorStop(0.55, '#141920'); gr.addColorStop(1, '#0d1014');
+          gr.addColorStop(0, '#2b2623'); gr.addColorStop(1, '#171413');
           bx.fillStyle = gr; bx.fillRect(0, 0, 4, 256);
           const bt = new THREE.CanvasTexture(bgc); bt.magFilter = THREE.LinearFilter; bt.minFilter = THREE.LinearFilter;
           scene.background = bt;
@@ -218,6 +218,9 @@
             }
           }
         });
+        // Softer reds, greens and blues than the stock arrows
+        const tone = { ff0000: 0xd8584f, '00ff00': 0x6fae52, '0000ff': 0x4b86cf, ffff00: 0xd9a441, '00ffff': 0x9aa3ab, ff00ff: 0x9aa3ab };
+        transformControl.traverse(o => { const c = o.material && o.material.color; if (c && tone[c.getHexString()] !== undefined) c.setHex(tone[c.getHexString()]); });
         scene.add(transformControl);
 
         const ambLight = new THREE.AmbientLight(0xffffff, 0.5); scene.add(ambLight);
@@ -226,13 +229,16 @@
 
         // The build plate is the horizontal (X/Y) plane at Z=0. GridHelper is
         // authored lying flat in the X/Z plane by default, so tip it up onto X/Y.
-        grid = new THREE.GridHelper(300, 30, 0xc2895f, 0x262b34); scene.add(grid);
+        grid = new THREE.GridHelper(300, 30, 0x7d5a44, 0x3d3530); scene.add(grid);
         grid.rotation.x = Math.PI / 2;
         grid.material.opacity = 0.5; grid.material.transparent = true;
         currentGridSize = 300;
 
-        const pMat = new THREE.MeshBasicMaterial({ color: 0x3d8ef5, wireframe: true, transparent: true, opacity: 0.1, side: THREE.DoubleSide });
+        const pMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, visible: false });   // only there to be tapped
         activeSketch.gridVisual = new THREE.Mesh(new THREE.PlaneGeometry(200, 200, 20, 20), pMat);
+        const sketchGrid = new THREE.GridHelper(200, 20, 0xa9c4e4, 0x86a3c6);
+        sketchGrid.rotation.x = Math.PI / 2; sketchGrid.material.transparent = true; sketchGrid.material.opacity = 0.45; sketchGrid.raycast = () => {};
+        activeSketch.gridVisual.add(sketchGrid);
         activeSketch.gridVisual.visible = false; scene.add(activeSketch.gridVisual);
         scene.add(activeSketch.visualizerGroup);
 
@@ -284,13 +290,15 @@
           const secs = Math.round((Date.now() - (savedSession.savedAt||Date.now()))/1000);
           const when = secs < 90 ? 'a moment ago' : secs < 3600 ? `about ${Math.round(secs/60)} minutes ago` : `about ${Math.round(secs/3600)} hours ago`;
           setTimeout(() => {
-            if (confirm(`ModelSmith found an unsaved session from ${when} (${savedSession.objects.length} object${savedSession.objects.length!==1?'s':''}).\n\nRestore it?`)) {
-              restoreSession(savedSession);
-            } else {
-              // keep it on disk until they actually build something new, so a
-              // mis-tap doesn't lose their work permanently.
-            }
-            updateSessionStatus();
+            // Autosave may have run while we waited, if they started building straight away.
+            if (_sessionTouched) return;
+            const n = savedSession.objects.length;
+            // Saying no keeps it on disk until something new is built, so a mis-tap
+            // doesn't lose the work for good.
+            msAsk({ title: 'Carry on where you left off?', text: `Your last session was saved ${when}, with ${n} part${n !== 1 ? 's' : ''} on the plate.`, yes: 'Restore it', no: 'Start fresh' }).then(yes => {
+              if (yes && !_sessionTouched) restoreSession(savedSession);
+              updateSessionStatus();
+            });
           }, 400);
         }
         }

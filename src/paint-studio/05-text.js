@@ -342,7 +342,6 @@
         const auto = $('ps-autovec');
         if (auto && !auto.checked) return l;          // user opted out
         const nl = addLayer('vector', 'Shape');
-        banner('New vector layer — shapes stay editable. Turn this off in Tool options.');
         return nl;
       }
 
@@ -465,6 +464,6 @@
         closeTextPop();
         ensureTextFont(liveText.key).then(() => composite())
           .catch(() => banner("⚠️ Couldn't load that font — try another, or upload a TTF/OTF."));
-        banner('Drag to move it. Change font/size below. Enter — or another tool — sets it down.');
+        banner('Drag to move it. Change the font and size in the options bar. Enter, or another tool, sets it down.');
       }
 

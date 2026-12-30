@@ -54,7 +54,11 @@
       }
 
       function syncColorUI() {
-        if (liveText) { liveText.colour = toolColor(); composite(); }
+        if (colourTarget) colourTarget.set(toHex(fg));
+        else {
+          if (liveText) { liveText.colour = toolColor(); composite(); }
+          mainColourChanged(toHex(fg));
+        }
         const hexv = toHex(fg);
         const { r, g, b } = hsv2rgb(fg.h, fg.s, fg.v);
         const set = (id, v) => { const e = $(id); if (e && document.activeElement !== e) e.value = v; };
@@ -75,6 +79,23 @@
         if (window.syncFgBg) window.syncFgBg();
       }
 
+      // ── The picker, borrowed ──
+      // Fill, Stroke and other colour buttons use the same picker as the main
+      // colour. While it's borrowed, the main colour is put aside.
+      let colourTarget = null;
+      function pickColourFor(get, set, btn) {
+        const pop = $('ps-color-pop'), same = colourTarget && colourTarget.btn === btn;
+        endColourTarget(); if (same) { pop.classList.remove('open'); return; }
+        colourTarget = { keep: fg, set: () => {}, btn }; fg = fromHex(get()) || { ...fg }; pop.classList.add('open'); syncColorUI(); colourTarget.set = set; placePicker(btn);
+      }
+      function endColourTarget() { if (!colourTarget) return; fg = colourTarget.keep; colourTarget = null; syncColorUI(); }
+      // Next to the button that opened it, kept on the screen.
+      function placePicker(btn) {
+        const pop = $('ps-color-pop'), a = pop.offsetParent.getBoundingClientRect(), r = btn.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+        const side = r.left < a.left + 60 && wideScreen(), x = side ? r.right - a.left + 8 : r.left - a.left + r.width / 2 - w / 2;
+        const y = side ? r.bottom - a.top - h : r.top - a.top > h + 12 ? r.top - a.top - h - 8 : r.bottom - a.top + 8;
+        pop.style.left = Math.max(8, Math.min(a.width - w - 8, x)) + 'px'; pop.style.top = Math.max(8, Math.min(a.height - h - 8, y)) + 'px';
+      }
       function renderSwatches() {
         const box = $('ps-swatches'); if (!box) return;
         box.innerHTML = '';
@@ -119,11 +140,12 @@
         railDrag($('ps-alpha'), (x) => { fg.a = x; });
 
         const pop = $('ps-color-pop');
-        $('ps-color-open').onclick = (e) => { e.stopPropagation(); pop.classList.toggle('open'); syncColorUI(); };
+        $('ps-color-open').onclick = (e) => { e.stopPropagation(); endColourTarget(); pop.classList.toggle('open'); syncColorUI(); placePicker($('ps-color-open')); };
+        new MutationObserver(() => { if (!pop.classList.contains('open')) endColourTarget(); }).observe(pop, { attributes: true, attributeFilter: ['class'] });
         $('ps-color-close').onclick = () => pop.classList.remove('open');
         document.addEventListener('pointerdown', (e) => {
           if (!pop.classList.contains('open')) return;
-          if (pop.contains(e.target) || $('ps-color-open').contains(e.target)) return;
+          if (pop.contains(e.target) || $('ps-color-open').contains(e.target) || e.target.closest('.colour-well')) return;
           pop.classList.remove('open');
         });
         $('ps-swap').onclick = () => { const t = fg; fg = bg; bg = t; syncColorUI(); };

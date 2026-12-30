@@ -22,6 +22,44 @@
         sel = mask; selBounds = { x0, y0, x1, y1 };
       }
 
+      // ── Adding to a selection, taking away, and soft edges ──
+      let selMode = 'new', polyPts = null, polyOp = 'new', polyHover = null;
+      // Shift adds, Alt takes away, both together keep the overlap. Otherwise it's
+      // whichever button is pressed in the options bar.
+      const selOp = (e) => !sel ? 'new' : e.shiftKey && e.altKey ? 'meet' : e.shiftKey ? 'add' : e.altKey ? 'sub' : selMode;
+      function setSelection(m, op) {
+        if (floatSel) dropSelection();
+        if (sel && op && op !== 'new') for (let i = 0; i < m.length; i++) m[i] = op === 'add' ? sel[i] | m[i] : op === 'sub' ? (sel[i] && !m[i] ? 1 : 0) : sel[i] & m[i];
+        m._feather = Math.max(0, Math.min(200, parseFloat($('ps-feather').value) || 0));
+        selFromMask(m);
+      }
+      function selectPath(draw, op) { setSelection(maskFromDraw(draw), op); composite(); banner(sel ? 'Selected. Painting stays inside it.' : 'Nothing selected.'); }
+      // The selection's box, with room for a soft edge.
+      function selRect() {
+        const f = Math.ceil((sel._feather || 0) * 1.5), b = selBounds;
+        return { x0: Math.max(0, b.x0 - f), y0: Math.max(0, b.y0 - f), x1: Math.min(W - 1, b.x1 + f), y1: Math.min(H - 1, b.y1 + f) };
+      }
+      function drawSelDrag() {
+        const line = (fn) => { vctx.save(); vctx.lineWidth = 1 / zoom; vctx.beginPath(); fn(); vctx.strokeStyle = 'rgba(0,0,0,.6)'; vctx.stroke(); vctx.setLineDash([4 / zoom, 4 / zoom]); vctx.strokeStyle = '#fff'; vctx.stroke(); vctx.restore(); };
+        if (polyPts && polyPts.length) line(() => { polyPts.forEach((p, i) => i ? vctx.lineTo(p.x, p.y) : vctx.moveTo(p.x, p.y)); if (polyHover) vctx.lineTo(polyHover.x, polyHover.y); });
+        if (!selDrag) return;
+        const d = selDrag;
+        line(() => {
+          if (tool === 'selrect') vctx.rect(Math.min(d.x0, d.x1), Math.min(d.y0, d.y1), Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0));
+          else if (tool === 'seloval') vctx.ellipse((d.x0 + d.x1) / 2, (d.y0 + d.y1) / 2, Math.abs(d.x1 - d.x0) / 2, Math.abs(d.y1 - d.y0) / 2, 0, 0, Math.PI * 2);
+          else d.pts.forEach((p, i) => i ? vctx.lineTo(p.x, p.y) : vctx.moveTo(p.x, p.y));
+        });
+      }
+      function polyDown(e, p) {
+        if (!polyPts) { polyPts = [{ x: p.x, y: p.y }]; polyOp = selOp(e); drawOverlay(); return; }
+        if (polyPts.length > 2 && near(polyPts[0], p, coarse() ? 20 : 10)) return polyDone();
+        polyPts.push({ x: p.x, y: p.y }); drawOverlay();
+      }
+      function polyDone() {
+        const q = polyPts; polyPts = null; polyHover = null; if (!q || q.length < 3) { drawOverlay(); return; }
+        selectPath(x => { x.beginPath(); q.forEach((p, i) => i ? x.lineTo(p.x, p.y) : x.moveTo(p.x, p.y)); x.closePath(); x.fill(); }, polyOp);
+      }
+
       // Rasterise a shape into a selection mask via an offscreen canvas.
       function maskFromDraw(drawFn) {
         const c = document.createElement('canvas'); c.width = W; c.height = H;
@@ -41,7 +79,7 @@
       // grabbing a subject by clicking its background.
       // Samples a CLEAN flatten, never the on-screen canvas, which also carries
       // overlay graphics (ants, handles) that would corrupt the match.
-      function magicSelect(sx, sy) {
+      function magicSelect(sx, sy, op) {
         sx = Math.floor(sx); sy = Math.floor(sy);
         if (sx < 0 || sy < 0 || sx >= W || sy >= H) return;
         const pct = parseInt($('ps-tol') ? $('ps-tol').value : 25) || 0;
@@ -78,7 +116,7 @@
           }
         }
         if (invert) for (let p = 0; p < m.length; p++) m[p] = m[p] ? 0 : 1;
-        selFromMask(m);
+        setSelection(m, op);
       }
 
       // Flip the current selection inside-out.
@@ -87,6 +125,7 @@
         if (!sel) { selFromMask(new Uint8Array(W * H).fill(1)); composite(); return; }
         const m = new Uint8Array(W * H);
         for (let p = 0; p < sel.length; p++) m[p] = sel[p] ? 0 : 1;
+        m._feather = sel._feather;
         selFromMask(m); composite();
       }
 
@@ -100,8 +139,10 @@
         const img = x.createImageData(W, H);
         for (let p = 0; p < sel.length; p++) { if (sel[p]) { const i = p * 4; img.data[i] = 255; img.data[i+1] = 255; img.data[i+2] = 255; img.data[i+3] = 255; } }
         x.putImageData(img, 0, 0);
-        c._for = sel; selMaskCanvas = c;
-        return c;
+        let out = c;
+        if (sel._feather) { out = document.createElement('canvas'); out.width = W; out.height = H; const o = out.getContext('2d'); o.filter = `blur(${sel._feather / 2}px)`; o.drawImage(c, 0, 0); }
+        out._for = sel; selMaskCanvas = out;
+        return out;
       }
 
       // Apply a drawing operation restricted to the selection: draw into a scratch
@@ -127,31 +168,30 @@
         vctx.setLineDash([3 * px, 4 * px]);  // dotted, with clear gaps
         vctx.lineDashOffset = -selAnts * px;
         vctx.lineCap = 'round';
-        const edges = [];
-        const { x0, y0, x1, y1 } = selBounds;
-        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-          const p = y * W + x;
-          if (!sel[p]) continue;
-          if (!x || !sel[p - 1]) edges.push([x, y, x, y + 1]);
-          if (x === W - 1 || !sel[p + 1]) edges.push([x + 1, y, x + 1, y + 1]);
-          if (!y || !sel[p - W]) edges.push([x, y, x + 1, y]);
-          if (y === H - 1 || !sel[p + W]) edges.push([x, y + 1, x + 1, y + 1]);
+        if (sel._path == null) {           // worked out once for each selection
+          const q = sel._path = new Path2D(), { x0, y0, x1, y1 } = selBounds;
+          for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+            const p = y * W + x;
+            if (!sel[p]) continue;
+            if (!x || !sel[p - 1]) { q.moveTo(x, y); q.lineTo(x, y + 1); }
+            if (x === W - 1 || !sel[p + 1]) { q.moveTo(x + 1, y); q.lineTo(x + 1, y + 1); }
+            if (!y || !sel[p - W]) { q.moveTo(x, y); q.lineTo(x + 1, y); }
+            if (y === H - 1 || !sel[p + W]) { q.moveTo(x, y + 1); q.lineTo(x + 1, y + 1); }
+          }
         }
-        vctx.beginPath();
-        edges.forEach(([a, b, c2, d2]) => { vctx.moveTo(a, b); vctx.lineTo(c2, d2); });
         // a soft dark halo underneath keeps the dots readable on light artwork,
         // without the hard alternating flash of a classic two-tone marquee
         vctx.strokeStyle = 'rgba(0,0,0,.45)';
         vctx.lineWidth = 2.5 * px;
         vctx.setLineDash([]);
         vctx.globalAlpha = 0.35;
-        vctx.stroke();
+        vctx.stroke(sel._path);
         vctx.globalAlpha = 1;
         vctx.setLineDash([3 * px, 4 * px]);
         vctx.lineDashOffset = -selAnts * px;
         vctx.lineWidth = 1.25 * px;
         vctx.strokeStyle = 'rgba(255,255,255,.95)';
-        vctx.stroke();
+        vctx.stroke(sel._path);
         vctx.restore();
       }
 
@@ -170,26 +210,32 @@
         dodge:       ['size','flow','hard','zoom'],
         burn:        ['size','flow','hard','zoom'],
         clone:       ['size','flow','clonesrc','zoom'],
-        triangle:    ['colour','size','vecfill','ratio','zoom'],
-        hexagon:     ['colour','size','vecfill','ratio','zoom'],
-        polygon:     ['colour','size','sides','vecfill','ratio','zoom'],
-        star:        ['colour','size','sides','vecfill','ratio','zoom'],
-        arrow:       ['colour','size','vecfill','ratio','zoom'],
+        triangle:    ['vecfill','size','dash','ratio'],
+        hexagon:     ['vecfill','size','dash','ratio'],
+        polygon:     ['sides','vecfill','size','dash','ratio'],
+        star:        ['sides','vecfill','size','dash','ratio'],
+        arrow:       ['vecfill','size','angle'],
         fill:        ['colour','tol','zoom'],
         gradient:    ['colour','flow','grad','zoom'],
         picker:      ['colour','zoom'],
-        rect:        ['colour','size','vecfill','ratio','zoom'],
-        ellipse:     ['colour','size','vecfill','ratio','zoom'],
-        line:        ['colour','size','vecfill','ratio','zoom'],
-        pen:         ['colour','size','vecfill','zoom'],
-        vedit:       ['zoom'],
+        rect:        ['vecfill','size','corner','dash','ratio'],
+        ellipse:     ['vecfill','size','dash','ratio'],
+        line:        ['vecfill','size','dash','angle'],
+        pen:         ['vecfill','size','dash','angle','pen'],
+        objsel:      ['vecfill','size','corner','dash'],
+        vedit:       ['vecfill','size','dash'],
         text:        ['colour','text','warp','zoom'],
-        move:        ['zoom'],
+        move:        ['autosel','align','zoom'],
+        transform:   ['xform'],
+        crop:        ['crop'],
+        hand:        ['zoom'],
+        zoom:        ['zoom'],
         puppet:      ['zoom'],
-        selrect:     ['selops','ratio','zoom'],
-        seloval:     ['selops','ratio','zoom'],
-        lasso:       ['selops','zoom'],
-        magic:       ['tol','selops','zoom'],
+        selrect:     ['selmode','feather','selops','ratio'],
+        seloval:     ['selmode','feather','selops','ratio'],
+        lasso:       ['selmode','feather','selops'],
+        polylasso:   ['selmode','feather','selops'],
+        magic:       ['selmode','tol','feather','selops'],
         selmove:     ['selops','zoom']
       };
       // Which contextual settings block belongs to each tool. Mirrors the tool
@@ -200,13 +246,13 @@
         spray:'brush', eraser:'brush', smudge:'brush', blurbrush:'brush', clone:'brush',
         dodge:'brush', burn:'brush',
         line:'shape', rect:'shape', ellipse:'shape', triangle:'shape', hexagon:'shape',
-        polygon:'shape', star:'shape', arrow:'shape', pen:'shape', vedit:'shape',
+        polygon:'shape', star:'shape', arrow:'shape', pen:'shape', objsel:'object', vedit:'object',
         text:'text',
-        selrect:'select', seloval:'select', lasso:'select', magic:'select', selmove:'select',
+        selrect:'select', seloval:'select', lasso:'select', polylasso:'select', magic:'select', selmove:'select',
         transform:'transform',
         fill:'none', gradient:'none', picker:'none', move:'none'
       };
-      const CTX_LABEL = { brush:'Brush', shape:'Shape', text:'Text', select:'Selection', transform:'Transform', none:'Tool' };
+      const CTX_LABEL = { object:'Object', brush:'Brush', shape:'Shape', text:'Text', select:'Selection', transform:'Transform', none:'Tool' };
 
       function syncToolContext(t) {
         const ctx = TOOL_CTX[t] || 'none';
@@ -225,7 +271,7 @@
         // Tools with nothing extra (fill, picker, move) don't yank the panel around,
         // and we never override the Layers/Image/Files tab if the user is sitting
         // there on purpose AND the tool has no settings.
-        if (_wired && (ctx === 'brush' || ctx === 'shape' || ctx === 'text')) {
+        if (_wired && ctx !== 'none' && !(wideScreen() && _userPickedTab === 'colour')) {
           showPaintTab('tool');
         }
       }
@@ -233,13 +279,20 @@
       // Switch the paint sidebar to a given tab. Extracted so picking a tool can
       // bring its settings forward automatically, the way selecting Sketch on the
       // 3D side reveals the sketch tab.
-      function showPaintTab(t) {
+      //
+      // On a wide screen the layers have their own space under the tabs and always
+      // show; the tabs only choose what sits above them.
+      let _upper = 'colour';
+      function showPaintTab(t, force) {
+        const wide = wideScreen();
+        if (wide && t === 'layers') t = _upper; else if (t !== 'layers') _upper = t;
+        if (force) _userPickedTab = t;
         document.querySelectorAll('#paint-tabs button[data-ptab]').forEach(x =>
           x.classList.toggle('active', x.dataset.ptab === t));
         const btn = document.querySelector('#paint-tabs button[data-ptab="' + t + '"]');
         if (btn && $('paint-panel-title')) $('paint-panel-title').textContent = btn.textContent;
         ['layers','colour','tool','image','files'].forEach(k => {   // 'files' still hidden//shown so its controls keep working
-          const el = $('psec-' + k); if (el) el.style.display = (k === t) ? '' : 'none';
+          const el = $('psec-' + k); if (el) el.style.display = (k === t || (wide && k === 'layers')) ? '' : 'none';
         });
         // The History and Swatches docks belong with Layers, so they follow it
         // rather than being hidden behind their own tab.
@@ -258,5 +311,8 @@
         document.querySelectorAll('#paint-hud .hud-group').forEach(g => {
           g.style.display = want.includes(g.dataset.for) ? '' : 'none';
         });
+        const n = $('ps-toolname');
+        if (n) { n.innerHTML = svg(tool); const s = document.createElement('span'); s.textContent = shortName(labelOf(tool)); n.append(s); }
+        const fin = $('ps-pen-done'); if (fin) { fin.disabled = penPts.length < 2; $('ps-pen-close').disabled = penPts.length < 3; }
       }
 

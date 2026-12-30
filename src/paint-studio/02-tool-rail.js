@@ -3,6 +3,11 @@
       // a chevron that flies out the alternatives. `last` remembers which member
       // of the group was most recently used.
       const ICON = {
+        objsel: '<path d="M6 3 18.5 12.5l-6 .9 3.3 6.4-2.6 1.3-3.2-6.5L6 18.500Z" fill="currentColor"/>',
+        polylasso: '<path d="M3.500 9 9 3.500l11.500 4-3 8.500-9 1Z"/><path d="M8.500 17c1.500 1.800.5 4-2 4"/>',
+        crop: '<path d="M6.500 2.500v15h15"/><path d="M2.500 6.500h15v15"/>',
+        hand: '<path d="M8 12.500V5.700a1.500 1.500 0 0 1 3 0V11V4.200a1.500 1.500 0 0 1 3 0V11V5.700a1.500 1.500 0 0 1 3 0V13V9.200a1.500 1.500 0 0 1 3 0V15a6.500 6.500 0 0 1-6.500 6.500c-3 0-4.500-1.300-6-3.700L4.200 13.500a1.500 1.500 0 0 1 2.500-1.600Z"/>',
+        zoom: '<circle cx="10.500" cy="10.500" r="6.500"/><path d="m20.500 20.500-5.200-5.200"/>',
         triangle: '<path d="M12 4 21 19H3Z"/>',
         hexagon: '<path d="M12 2.5 20.5 7.2v9.6L12 21.5 3.5 16.8V7.2Z"/>',
         polygon: '<path d="M12 2.5 21.5 9.4 17.9 20.6H6.1L2.5 9.4Z"/>',
@@ -38,69 +43,92 @@
         text: '<path d="M4 6V4h16v2"/><path d="M12 4v16"/><path d="M9 20h6"/>'
       };
       const svg = (k) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${ICON[k] || ''}</svg>`;
-      const GROUP_CAP = { select: 'Select', paint: 'Paint', erase: 'Erase', retouch: 'Retouch', ink: 'Fill', vector: 'Shapes', type: 'Text', move: 'Move' };
+      const GROUP_CAP = { move: 'Move', object: 'Objects', marquee: 'Select', lasso: 'Lasso', magic: 'Magic', crop: 'Crop', eye: 'Picker', paint: 'Paint', erase: 'Erase', ink: 'Fill', retouch: 'Retouch', pen: 'Pen', type: 'Text', vector: 'Shapes', hand: 'Hand', zoom: 'Zoom' };
 
+      // Order and grouping follow the tool strip people know from Photoshop.
       const TOOL_GROUPS = [
-        { id: 'select', last: 'selrect', tools: [
-          { t: 'selrect', label: 'Rectangle select (S)' },
-          { t: 'seloval', label: 'Oval select' },
-          { t: 'lasso', label: 'Lasso select — draw freehand' },
-          { t: 'magic', label: 'Magic select — same colour (W)' },
-          { t: 'selmove', label: 'Move selected pixels' }
+        { id: 'move', last: 'move', tools: [
+          { t: 'move', label: 'Move — a layer, or the selected pixels' },
+          { t: 'transform', label: 'Transform — resize and turn' }
         ]},
+        { id: 'object', last: 'objsel', tools: [
+          { t: 'objsel', label: 'Select objects — move, resize and turn shapes' },
+          { t: 'vedit', label: 'Edit points — change a shape’s outline' }
+        ]},
+        { id: 'marquee', last: 'selrect', tools: [
+          { t: 'selrect', label: 'Rectangle select' },
+          { t: 'seloval', label: 'Oval select' }
+        ]},
+        { id: 'lasso', last: 'lasso', tools: [
+          { t: 'lasso', label: 'Lasso select — draw freehand' },
+          { t: 'polylasso', label: 'Straight-edge lasso — click corner to corner' }
+        ]},
+        { id: 'magic', last: 'magic', tools: [{ t: 'magic', label: 'Magic select — same colour' }] },
+        { id: 'crop', last: 'crop', tools: [{ t: 'crop', label: 'Crop' }] },
+        { id: 'eye', last: 'picker', tools: [{ t: 'picker', label: 'Colour picker' }] },
         { id: 'paint', last: 'brush', tools: [
-          { t: 'brush', label: 'Brush (B)' },
-          { t: 'pencil', label: 'Pencil — hard edge (N)' },
-          { t: 'marker', label: 'Marker — builds up (M)' },
-          { t: 'airbrush', label: 'Airbrush (A)' },
+          { t: 'brush', label: 'Brush' },
+          { t: 'pencil', label: 'Pencil — hard edge' },
+          { t: 'marker', label: 'Marker — builds up' },
+          { t: 'airbrush', label: 'Airbrush' },
           { t: 'calligraphy', label: 'Calligraphy nib' },
           { t: 'spray', label: 'Spray / stipple' }
         ]},
-        { id: 'erase', last: 'eraser', tools: [{ t: 'eraser', label: 'Eraser (E)' }] },
-        { id: 'retouch', last: 'smudge', tools: [
+        { id: 'erase', last: 'eraser', tools: [{ t: 'eraser', label: 'Eraser' }] },
+        { id: 'ink', last: 'fill', tools: [
+          { t: 'fill', label: 'Fill' },
+          { t: 'gradient', label: 'Gradient' }
+        ]},
+        { id: 'retouch', last: 'clone', tools: [
+          { t: 'clone', label: 'Clone stamp — Alt+click to set source' },
           { t: 'smudge', label: 'Smudge' },
           { t: 'blurbrush', label: 'Blur brush' },
           { t: 'dodge', label: 'Dodge — lighten' },
-          { t: 'burn', label: 'Burn — darken' },
-          { t: 'clone', label: 'Clone stamp — Alt+click to set source' }
+          { t: 'burn', label: 'Burn — darken' }
         ]},
-        { id: 'ink', last: 'fill', tools: [
-          { t: 'fill', label: 'Fill (G)' },
-          { t: 'gradient', label: 'Gradient' },
-          { t: 'picker', label: 'Colour picker (I)' }
-        ]},
+        { id: 'pen', last: 'pen', tools: [{ t: 'pen', label: 'Pen — click for corners, drag for curves' }] },
+        { id: 'type', last: 'text', tools: [{ t: 'text', label: 'Text — click to place' }] },
         { id: 'vector', last: 'rect', tools: [
           { t: 'rect', label: 'Rectangle' },
           { t: 'ellipse', label: 'Ellipse' },
           { t: 'line', label: 'Line' },
           { t: 'triangle', label: 'Triangle' },
           { t: 'hexagon', label: 'Hexagon' },
-          { t: 'polygon', label: 'Polygon — set sides below' },
-          { t: 'star', label: 'Star — set points below' },
-          { t: 'arrow', label: 'Arrow' },
-          { t: 'pen', label: 'Pen — click points, double-click to finish' },
-          { t: 'vedit', label: 'Edit vector points — drag handles' }
+          { t: 'polygon', label: 'Polygon — set sides in the options bar' },
+          { t: 'star', label: 'Star — set points in the options bar' },
+          { t: 'arrow', label: 'Arrow' }
         ]},
-        { id: 'type', last: 'text', tools: [{ t: 'text', label: 'Text — click to place (T)' }] },
-        { id: 'move', last: 'move', tools: [
-          { t: 'move', label: 'Move layer (V)' },
-          { t: 'transform', label: 'Transform — scale / rotate a selection' }
-        ]}
+        { id: 'hand', last: 'hand', tools: [{ t: 'hand', label: 'Hand — move the view (or hold Space)' }] },
+        { id: 'zoom', last: 'zoom', tools: [{ t: 'zoom', label: 'Zoom — click in, Alt+click out' }] }
       ];
       const groupOf = (t) => TOOL_GROUPS.find(g => g.tools.some(x => x.t === t));
-      window.msPaintTools = { list: () => TOOL_GROUPS.flatMap(g => g.tools), set: (t) => setTool(t) };
+      // Shortcut id for a tool, where it isn't simply the tool's own name.
+      const KEY_ID = { move: 'moveTool', objsel: 'objectTool', vedit: 'objectTool', selrect: 'marquee', seloval: 'marquee', polylasso: 'lasso',
+        gradient: 'fill', dodge: 'tone', burn: 'tone', marker: 'brush', airbrush: 'brush', calligraphy: 'brush', spray: 'brush',
+        rect: 'shapeTool', ellipse: 'shapeTool', line: 'shapeTool', triangle: 'shapeTool', hexagon: 'shapeTool', polygon: 'shapeTool', star: 'shapeTool', arrow: 'shapeTool' };
+      const keyOf = (t) => Keys.label('paint', KEY_ID[t] || t);
+      // Tools that Simple leaves out
+      const ADV = new Set(['calligraphy', 'spray', 'smudge', 'blurbrush', 'dodge', 'burn', 'clone', 'gradient',
+        'hexagon', 'polygon', 'star', 'pen', 'vedit', 'polylasso']);
+      const shortName = (l) => l.replace(/ — .*/, '');
+      const toolItem = ({ t, label }) => ({ label: shortName(label), icon: svg(t).replace('<svg', '<svg class="mi-ic"'), k: KEY_ID[t] || t, adv: ADV.has(t), fn: () => setTool(t) });
+      const toolMenu = () => TOOL_GROUPS.map(g => g.tools.length === 1 ? toolItem(g.tools[0])
+        : { label: GROUP_CAP[g.id], icon: svg(g.tools[0].t).replace('<svg', '<svg class="mi-ic"'), adv: g.tools.every(x => ADV.has(x.t)), items: g.tools.map(toolItem) });
+      window.msPaintTools = { adv: [...ADV], list: () => TOOL_GROUPS.flatMap(g => g.tools), set: (t) => setTool(t) };
       const labelOf = (t) => { const g = groupOf(t); const e = g && g.tools.find(x => x.t === t); return e ? e.label : t; };
 
       function buildRail() {
         const rail = $('paint-rail'); if (!rail) return;
-        rail.innerHTML = '';
+        rail.querySelectorAll('.rail-slot, .rail-sep').forEach(e => e.remove());
+        const after = rail.firstChild;        // the colours, on a wide screen
         TOOL_GROUPS.forEach((g, gi) => {
-          if (gi) { const sep = document.createElement('div'); sep.className = 'rail-sep'; rail.appendChild(sep); }
+          if (gi && /^(marquee|paint|pen|hand)$/.test(g.id)) { const sep = document.createElement('div'); sep.className = 'rail-sep'; rail.insertBefore(sep, after); }
           const slot = document.createElement('div');
-          slot.className = 'rail-slot'; slot.dataset.group = g.id;
+          slot.className = 'rail-slot' + (g.tools.every(x => ADV.has(x.t)) ? ' rail-adv' : ''); slot.dataset.group = g.id;
           const main = document.createElement('button');
           main.className = 'rail-main'; main.dataset.ptool = g.last;
-          main.innerHTML = svg(g.last) + `<span class="tip">${labelOf(g.last)}</span><span class="rail-cap">${GROUP_CAP[g.id] || ''}</span>`;
+          main.innerHTML = svg(g.last) + `<span class="rail-cap">${GROUP_CAP[g.id] || ''}</span>`;
+          main.dataset.tip = labelOf(g.last); main.dataset.k = KEY_ID[g.last] || g.last;
           main.onclick = () => setTool(g.last);
           slot.appendChild(main);
           if (g.tools.length > 1) {
@@ -108,9 +136,14 @@
             chev.className = 'rail-chev'; chev.title = 'More tools';
             chev.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="m8 10 4 4 4-4"/></svg>';
             chev.onclick = (e) => { e.stopPropagation(); openFlyout(g, slot); };
+            // Right-click or press and hold the tool itself does the same.
+            let hold = null;
+            slot.addEventListener('contextmenu', (e) => { e.preventDefault(); openFlyout(g, slot); });
+            slot.addEventListener('pointerdown', () => { hold = setTimeout(() => openFlyout(g, slot), 450); });
+            ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => slot.addEventListener(ev, () => clearTimeout(hold)));
             slot.appendChild(chev);
           }
-          rail.appendChild(slot);
+          rail.insertBefore(slot, after);
         });
         refreshRail();
       }
@@ -123,19 +156,16 @@
         f.className = 'rail-flyout';
         g.tools.forEach(({ t, label }) => {
           const b = document.createElement('button');
-          b.className = 'rail-fly-btn' + (t === tool ? ' active' : '');
+          b.className = 'rail-fly-btn' + (t === tool ? ' active' : '') + (ADV.has(t) ? ' rail-adv' : '');
           b.dataset.ptool = t;
-          b.innerHTML = svg(t) + `<span>${label}</span>`;
+          b.innerHTML = svg(t) + `<span>${label}</span>` + (keyOf(t) ? `<kbd class="mi-key">${keyOf(t)}</kbd>` : '');
           b.onclick = () => { setTool(t); closeFlyout(); };
           f.appendChild(b);
         });
         document.body.appendChild(f);
         const r = slot.getBoundingClientRect();
-        f.style.top = Math.max(8, r.top - 4) + 'px';
-        // open on whichever side has room (the rail can be flipped right)
-        const right = r.left > window.innerWidth / 2;
-        if (right) f.style.right = (window.innerWidth - r.left + 8) + 'px';
-        else f.style.left = (r.right + 8) + 'px';
+        if (wideScreen()) { f.style.left = (r.right + 4) + 'px'; f.style.top = Math.max(8, Math.min(r.top - 4, window.innerHeight - f.offsetHeight - 8)) + 'px'; }
+        else { f.style.left = Math.max(8, Math.min(r.left, window.innerWidth - f.offsetWidth - 8)) + 'px'; f.style.top = (r.bottom + 4) + 'px'; }
         flyout = f;
         setTimeout(() => document.addEventListener('pointerdown', onDocDown, { once: true }), 0);
         function onDocDown(e) { if (f.contains(e.target)) { setTimeout(() => document.addEventListener('pointerdown', onDocDown, { once: true }), 0); return; } closeFlyout(); }
@@ -146,40 +176,41 @@
           const g = TOOL_GROUPS.find(x => x.id === slot.dataset.group);
           const main = slot.querySelector('.rail-main');
           main.dataset.ptool = g.last;
-          main.innerHTML = svg(g.last) + `<span class="tip">${labelOf(g.last)}</span><span class="rail-cap">${GROUP_CAP[g.id] || ''}</span>`;
+          main.innerHTML = svg(g.last) + `<span class="rail-cap">${GROUP_CAP[g.id] || ''}</span>`;
+          main.dataset.tip = labelOf(g.last); main.dataset.k = KEY_ID[g.last] || g.last;
           main.onclick = () => setTool(g.last);
           slot.classList.toggle('active', g.tools.some(x => x.t === tool));
+          if (!wideScreen() && slot.matches('.active')) { const r = slot.parentElement; if (slot.offsetLeft < r.scrollLeft || slot.offsetLeft + slot.offsetWidth > r.scrollLeft + r.clientWidth) r.scrollLeft = slot.offsetLeft - r.clientWidth / 2; }
         });
       }
 
       function setTool(t) {
         if (tool === 'pen' && penPts.length) finishPen();
+        // Objects have their own box with handles, so Transform means that one.
+        if (t === 'transform' && active() && active().kind === 'vector') { t = 'objsel'; selectAllObjects(); }
+        const before = tool;
+        polyPts = null; crop = null; snapLines = [];
         if (liveText && t !== 'text') commitText();   // settle live text on tool change
         if (xform && t !== 'transform') commitTransform();  // settle a transform on tool change
         // a lifted selection is committed when you move on to another tool
-        if (floatSel && t !== 'selmove') dropSelection();
+        if (floatSel && t !== 'selmove' && t !== 'move') dropSelection();
         tool = t;
         const g = groupOf(t); if (g) g.last = t;
-        vSel = null; vHover = null;
+        vHover = null;
+        if (t === 'vedit') vSel = osel.length === 1 && objLayer() ? { shapeIndex: objLayer().shapes.indexOf(osel[0]) } : null;
+        else vSel = null;
+        if (vSel && vSel.shapeIndex < 0) vSel = null;
         refreshRail();
         syncHud();
         syncToolContext(t);
         syncSizeUI();
         // Ring tools hide the OS cursor — the drawn ring IS the cursor, and two
         // overlapping pointers is worse than one.
-        const c = RING_TOOLS.test(t) ? 'none'
-          : t === 'picker' ? 'copy'
-          : t === 'move' || t === 'selmove' ? 'move'
-          : t === 'vedit' ? 'default'
-          : t === 'text' ? 'text'
-          : 'crosshair';
-        if (view) view.style.cursor = c;
+        setCursor();
+        if (t === 'transform') { beginTransform(); if (!xform) { tool = 'move'; groupOf('move').last = 'move'; refreshRail(); syncHud(); syncToolContext(tool); setCursor(); return; } xform.back = before === 'transform' ? 'move' : before; }
+        if (t === 'crop') startCrop();
         composite();
-        if (t === 'vedit') {
-          const l = active();
-          if (l && l.kind !== 'vector') banner('Pick a vector layer (VEC) to edit its points.');
-          drawVectorHandles();
-        }
+        syncProps();
         banner(labelOf(t));
       }
 

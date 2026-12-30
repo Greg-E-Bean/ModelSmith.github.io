@@ -177,55 +177,64 @@
       // Sketch snapping options — toggleable, so free drawing is still possible.
       let sketchSnap = { grid: false, gridSize: 5, points: true, angle: false, angleStep: 15 };
 
-      function snapPoint(pt) {
-        let snapRadius = 4.0;
-        let closestPt = null;
-        let minDist = snapRadius;
-        activeSketch.isSnapped = false;
-
-        // 1) Snap to existing endpoints and midpoints (geometry snapping).
-        if (sketchSnap.points) {
-          activeSketch.segments.forEach(seg => {
-            const d1 = pt.distanceTo(seg.p1);
-            if (d1 < minDist) { minDist = d1; closestPt = seg.p1.clone(); }
-            const d2 = pt.distanceTo(seg.p2);
-            if (d2 < minDist) { minDist = d2; closestPt = seg.p2.clone(); }
-            // midpoint
-            const mid = seg.p1.clone().add(seg.p2).multiplyScalar(0.5);
-            const dm = pt.distanceTo(mid);
-            if (dm < minDist) { minDist = dm; closestPt = mid; }
+      // Snaps within a fixed distance on screen, whatever the zoom: ends first,
+      // then middles and centres, then anywhere along a line. `free` skips the
+      // angle rules (used while dragging points).
+      function snapPoint(pt, free) {
+        activeSketch.isSnapped = false; activeSketch.snapKind = null; activeSketch.guide = null;
+        const px = sketchPx(), reach = pickPx(11, 20) * px, tmp = activeSketch.tempPoints || [];
+        const take = (p, kind) => { pt.copy(p); activeSketch.isSnapped = true; activeSketch.snapKind = kind; return pt; };
+        if (sketchSnap.points && !(free && activeSketch.drag && !activeSketch.drag.moved)) {
+          const segs = activeSketch.drag ? activeSketch.drag.orig : activeSketch.segments;
+          let best = null, bd = reach, kind = null;
+          const see = (p, k, bias) => { if (activeSketch.drag && p.distanceTo(activeSketch.drag.from) < 0.01) return; const d = pt.distanceTo(p) + bias * px; if (d < bd) { bd = d; best = p; kind = k; } };
+          tmp.forEach(p => see(p, 'end', 0));
+          const curves = new Map();
+          segs.forEach(s => {
+            if (s.c) { let l = curves.get(s.c); if (!l) curves.set(s.c, l = []); l.push(s); return; }
+            see(s.p1, 'end', 0); see(s.p2, 'end', 0);
+            see(s.p1.clone().add(s.p2).multiplyScalar(0.5), 'middle', 2);
           });
-        }
-
-        if (closestPt) { pt.copy(closestPt); activeSketch.isSnapped = true; return pt; }
-
-        // 2) Angle snap: constrain the line from the previous point to fixed angles.
-        //    Only while a segment is in progress, and only if no geometry snap won.
-        if (sketchSnap.angle && activeSketch.tempPoints && activeSketch.tempPoints.length) {
-          const a = activeSketch.tempPoints[activeSketch.tempPoints.length - 1];
-          const dx = pt.x - a.x, dy = pt.y - a.y;
-          const len = Math.hypot(dx, dy);
-          if (len > 0.01) {
-            const step = (sketchSnap.angleStep * Math.PI) / 180;
-            const ang = Math.round(Math.atan2(dy, dx) / step) * step;
-            pt.x = a.x + Math.cos(ang) * len;
-            pt.y = a.y + Math.sin(ang) * len;
-            activeSketch.isSnapped = true;
+          curves.forEach(l => {
+            const count = new Map(), key = p => p.x.toFixed(2) + ',' + p.y.toFixed(2);
+            l.forEach(s => [s.p1, s.p2].forEach(p => { const k = key(p), h = count.get(k); if (h) h.n++; else count.set(k, { n: 1, p }); }));
+            let ends = 0; count.forEach(h => { if (h.n === 1) { ends++; see(h.p, 'end', 0); } });
+            if (!ends && l.length > 7) { const c = new THREE.Vector2(); l.forEach(s => c.add(s.p1)); see(c.divideScalar(l.length), 'middle', 2); }   // centre of a circle
+          });
+          if (best) return take(best, kind);
+          if (!free) {
+            bd = reach * 0.6;
+            segs.forEach(s => {
+              const d = s.p2.clone().sub(s.p1), t = pt.clone().sub(s.p1).dot(d) / d.lengthSq(); if (t < 0 || t > 1) return;
+              const q = s.p1.clone().addScaledVector(d, t), dist = q.distanceTo(pt); if (dist < bd) { bd = dist; best = q; }
+            });
+            if (best) return take(best, 'line');
           }
         }
-
-        // 3) Grid snap: round to the nearest grid cell (applied last, so a point
-        //    snap or angle snap takes precedence when active).
-        if (sketchSnap.grid && !activeSketch.isSnapped) {
-          const g = sketchSnap.gridSize;
-          pt.x = Math.round(pt.x / g) * g;
-          pt.y = Math.round(pt.y / g) * g;
-          activeSketch.isSnapped = true;
+        if (!free && tmp.length && (activeSketch.tool === 'line' || activeSketch.tool === 'arc3')) {
+          const a = tmp[tmp.length - 1], dx = pt.x - a.x, dy = pt.y - a.y, len = Math.hypot(dx, dy);
+          if (len > 0.01) {
+            // Angle lock if it's on; otherwise a gentle pull to level and square.
+            const step = (sketchSnap.angle || shiftHeld ? sketchSnap.angleStep : 90) * Math.PI / 180, raw = Math.atan2(dy, dx), ang = Math.round(raw / step) * step;
+            if (sketchSnap.angle || shiftHeld || Math.abs(raw - ang) * len < 6 * px) {
+              const dir = new THREE.Vector2(Math.cos(ang), Math.sin(ang)); let l = len * Math.cos(raw - ang);
+              if (sketchSnap.grid) l = Math.round(l / sketchSnap.gridSize) * sketchSnap.gridSize || l;
+              activeSketch.guide = { from: a.clone(), dir };
+              return take(a.clone().addScaledVector(dir, l), 'angle');
+            }
+          }
         }
+        if (sketchSnap.grid) { const g = sketchSnap.gridSize; return take(new THREE.Vector2(Math.round(pt.x / g) * g, Math.round(pt.y / g) * g), 'grid'); }
         return pt;
       }
 
-      function onPointerDown(e) {
+      let _tap = null;                  // a finger that hasn't lifted yet
+      function onPointerDown(e, lifted) {
+        if (e.pointerType === 'touch' && !lifted) {
+          if (!e.isPrimary) { if (_tap) { _tap = null; if (currentMode === 'sketching') { activeSketch.drag = null; renderSegments(); } } return; }
+          const waits = (currentMode === 'sketching' && activeSketch.tool !== 'move') || currentMode === 'arm_plane' || activeTool === 'fillet';
+          if (waits) { _tap = { id: e.pointerId, x: e.clientX, y: e.clientY }; updateMouse(e); if (currentMode === 'sketching') handleSketchMove(); return; }
+        }
         if (e.button !== 0 || (transformControl && transformControl.axis !== null)) return;
         isMouseDown = true;
         updateMouse(e);
@@ -300,7 +309,7 @@
           // clicking empty space clears (unless holding shift, which keeps the set)
           if (!(multiSelectMode || e.shiftKey)) {
             clearSelection();
-            if (activeTool === 'fillet') { clearFilletHighlights(); filletState.edges = []; }
+            if (activeTool === 'fillet') resetFillet();
           }
         }
         updateStatus(); updateFloatingHUD();
@@ -338,94 +347,16 @@
         sculptBrush.ring.visible = true;
       }
 
-      function onPointerUp() {
+      function onPointerUp(e) {
+        if (_tap && e && e.pointerId === _tap.id) {
+          const slid = Math.hypot(e.clientX - _tap.x, e.clientY - _tap.y) > 14; _tap = null;
+          // when sketching, sliding is how you aim: the point lands where you let go
+          if (!slid || currentMode === 'sketching') onPointerDown(e, true);
+        }
+        if (currentMode === 'sketching') handleSketchUp();
         if (isMouseDown && currentMode === 'sculpt') { saveHistory(); }
         if (activeTool === 'paint') endPaintStroke();
         isMouseDown = false;
-      }
-
-      function onKeyDown(e) {
-        // The Paint studio has its own shortcuts; while it's on screen the 3D
-        // workspace should ignore keys entirely (otherwise Ctrl+Z would undo the
-        // 3D scene while the user is drawing).
-        const pApp = document.getElementById('paint-app');
-        if (pApp && pApp.style.display !== 'none') return;
-
-        // Ignore shortcuts while typing in a text/number field so values can be edited freely.
-        const t = e.target;
-        const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
-
-        // Escape resets an in-progress sketch, regardless of focus.
-        if (e.key === 'Escape' && currentMode === 'sketching') {
-          if (activeSketch.tool === 'spline' && activeSketch.tempPoints.length >= 2) {
-            sketchSnapshot();
-            let pts = new THREE.SplineCurve(activeSketch.tempPoints).getPoints(50);
-            for(let i=0; i<pts.length-1; i++) injectRawSegment(pts[i], pts[i+1]);
-            splitAllIntersections();
-          }
-          activeSketch.tempPoints = [];
-          activeSketch.arcStage = 0;
-          renderSegments();
-          hideDimOverlay();
-          banner("Sketch input reset.");
-          return;
-        }
-
-        // Escape clears the ruler tool's current measurement, regardless of focus.
-        if (e.key === 'Escape' && currentMode === 'measure') {
-          clearMeasure();
-          banner("Measurement cleared.");
-          return;
-        }
-
-        // While sketching, Ctrl+Z / Ctrl+Y (and Shift variants) undo/redo drawn
-        // elements — handled before the typing guard so it works even when the
-        // dimension box has focus.
-        if (currentMode === 'sketching' && (e.ctrlKey || e.metaKey)) {
-          const k = e.key.toLowerCase();
-          if (k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); sketchUndo(); return; }
-          if ((k === 'z' && e.shiftKey) || k === 'y' || k === 'r') { e.preventDefault(); e.stopPropagation(); sketchRedo(); return; }
-        }
-
-        if (typing) return;   // let inputs handle their own keys
-
-        // F frames the selection (or everything if nothing is selected) — a standard
-        // CAD shortcut for bringing lost geometry back into view.
-        if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          e.preventDefault();
-          frameObjects(selected.length ? selected : null);
-          return;
-        }
-
-        const mod = e.ctrlKey || e.metaKey;   // support ⌘ on macOS too
-
-        // Ctrl/Cmd shortcuts
-        if (mod) {
-          switch (e.key.toLowerCase()) {
-            case 'z':
-              e.preventDefault();
-              if (e.shiftKey) triggerRedo(); else triggerUndo();
-              return;
-            case 'y':
-              e.preventDefault(); triggerRedo(); return;
-            case 'r':
-              e.preventDefault(); triggerRedo(); return;   // Ctrl+R = redo (overrides page reload)
-            case 'c':
-              e.preventDefault(); copySelected(); return;
-            case 'x':
-              e.preventDefault(); cutSelected(); return;
-            case 'v':
-              e.preventDefault(); pasteClipboard(); return;
-            case 'd':
-              e.preventDefault(); duplicateSelected(); return;   // bonus: Ctrl+D duplicate
-          }
-          return;
-        }
-
-        // Plain keys
-        if (e.key === 'Delete' || e.key === 'Backspace') {
-          e.preventDefault(); deleteSelected(); return;
-        }
       }
 
       function setEmissive(obj, hex) {
@@ -525,7 +456,7 @@
 
       function refreshSelectionVisual() {
         objects.forEach(o => setEmissive(o, 0x000000));
-        selected.forEach(o => setEmissive(o, 0x0e3d44));
+        selected.forEach(o => setEmissive(o, 0x12100e));
 
         xrayClearAll();
         if (!xrayEnabled || !selected.length) return;
@@ -541,7 +472,7 @@
         // Stability: drop any objects that are no longer in the scene (deleted or
         // replaced by an operation) so a stale reference can't corrupt the pivot.
         selected = selected.filter(o => o && (o.parent === scene || o.parent === groupPivot));
-        if (activeTool === 'fillet') { transformControl.detach(); moveGizmoTarget = null; return; }
+        if (activeTool === 'fillet' || activeTool === 'pushpull') { transformControl.detach(); moveGizmoTarget = null; return; }   // arrows would catch the taps
         if (selected.length === 0) { transformControl.detach(); moveGizmoTarget = null; return; }
         if (selected.length === 1) { attachGizmoTarget(selected[0]); return; }
 
@@ -991,7 +922,7 @@
         return mesh;
       }
 
-      function executeAutoBoolean(operation) {
+      async function executeAutoBoolean(operation) {
         if (selected.length !== 1) return banner("⚠️ Select exactly 1 solid (or group) to use as the cutter.");
         if (selected[0].userData.isSketch) return banner("⚠️ Booleans work on solids — extrude the sketch first.");
         const cutterObj = selected[0];
@@ -1010,8 +941,10 @@
 
         const triCount = (m) => (m.geometry.index ? m.geometry.index.count : m.geometry.attributes.position.count) / 3;
         let totalTris = cutterMeshes.reduce((s,m)=>s+triCount(m),0) + targetMeshes.reduce((s,t)=>s+triCount(t.mesh),0);
-        if (totalTris > 16000 && !window._boolHeavyOK) {
-          const proceed = confirm(`These shapes are detailed (${Math.round(totalTris/1000)}k triangles combined), so this cut may take a while and briefly freeze the screen.\n\nTip: for a cleaner, faster cut, use lower-resolution shapes where you can.\n\nContinue anyway?`);
+        // Only the slow solver needs a warning: closed solids take milliseconds.
+        const slow = totalTris > 16000 && !cutterMeshes.concat(targetMeshes.map(t => t.mesh)).every(m => window.CSGEngine.fromMesh(m).isFastReady);
+        if (slow && !window._boolHeavyOK) {
+          const proceed = await msAsk({ title: 'This cut may take a while', text: `These shapes are very detailed (${Math.round(totalTris/1000)}k triangles), so the app may pause while it works. Lower-resolution shapes cut faster.`, yes: 'Carry on' });
           if (!proceed) { banner("Boolean cancelled."); return; }
           window._boolHeavyOK = true;
         }
@@ -1019,6 +952,7 @@
 
         setTimeout(() => {
           try {
+            xrayClearAll();        // or the see-through look would be baked into the result
             const CSG = window.CSGEngine;
             // Combine all cutter pieces into one CSG solid (handles grouped cutters).
             let bCut = CSG.fromMesh(cutterMeshes[0]);
@@ -1048,7 +982,7 @@
                 if (operation === 'union') res = bT.union(bCut);
                 else if (operation === 'subtract') res = bT.subtract(bCut);   // target minus cutter
                 else if (operation === 'intersect') res = bT.intersect(bCut);
-                if (!res || !res.polygons.length) return;   // nothing left of this body
+                if (!res || !res.triangleCount) return;   // nothing left of this body
                 const outMesh = csgToRecenteredMesh(res, mesh.material.clone());
                 if (!outMesh.geometry.attributes.position.count) return;
                 // Cutting can leave loose pieces (e.g. a tube's core inside a block) —
@@ -1069,14 +1003,14 @@
 
             objects.forEach(o => setEmissive(o, 0x000000));
             created.forEach(m => { m.castShadow = true; m.receiveShadow = true; scene.add(m); objects.push(m); });
-            selected = [created[0]]; setEmissive(created[0], 0x0e3d44); attachGizmoTarget(created[0]);
+            selected = [created[0]]; setEmissive(created[0], 0x12100e); attachGizmoTarget(created[0]);
             transformControl.setSpace('world');
             saveHistory(); updateStatus(); updateFloatingHUD();
             const pieces = created.length;
             banner(`${operation === 'subtract' ? 'Cut' : operation === 'intersect' ? 'Intersect' : operation === 'split' ? 'Split' : 'Merge'} complete — ${pieces} piece${pieces>1?'s':''}.`);
           } catch(err) {
             console.error(err); banner("⚠️ CSG error — try nudging the objects so faces overlap cleanly.");
-          }
+          } finally { refreshSelectionVisual(); }
           updateStatus(); updateFloatingHUD();
         }, 30);
       }
@@ -1086,7 +1020,7 @@
         scene.remove(oldA); scene.remove(oldB);
         objects = objects.filter(o => o !== oldA && o !== oldB);
         scene.add(resMesh); objects.push(resMesh);
-        selected = [resMesh]; setEmissive(resMesh, 0x0e3d44); attachGizmoTarget(resMesh);
+        selected = [resMesh]; setEmissive(resMesh, 0x12100e); attachGizmoTarget(resMesh);
         transformControl.setSpace('world');
         saveHistory();
       }

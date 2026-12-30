@@ -1,6 +1,6 @@
 
     // ── Builder dialogs with live preview ────────────────────────────────────
-    // 3D text, Image → 3D and Thread each have enough settings to warrant a
+    // 3D text, Image → 3D, Photos to 3D and the shape library each have enough settings to warrant a
     // window. Rather than rebuilding their controls (which would give two sets to
     // keep in sync), the existing sidebar section is MOVED into the dialog and
     // moved back on close — one set of controls, one implementation.
@@ -12,9 +12,10 @@
       const CFG = {
         text3d: { section: 'sec-text3d', title: '3D text',      run: 'bld-text3d-run' },
         img3d:  { section: 'sec-img3d',  title: 'Image → 3D',   run: null },
-        thread: { section: 'sec-thread', title: 'Screw thread', run: 'bld-thread-run' }
+        shapes: { section: 'sec-shapes', title: 'Shape library', run: 'bld-shape-add' },
+        photos: { section: 'sec-photo3d', title: 'Photos to 3D', run: 'bld-photo3d-run' }
       };
-      let openKey = null, home = null, homeNext = null;
+      let openKey = null, home = null, homeNext = null, homeDisp = '';
       let pr = null;   // { renderer, scene, camera, mesh }
 
       function ensurePreview() {
@@ -67,7 +68,7 @@
         if (!ensurePreview()) return;
         if (pr.mesh) { pr.scene.remove(pr.mesh); pr.mesh.geometry.dispose(); pr.mesh = null; }
         if (!geo) { pr.renderer.clear(); return; }
-        pr.mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xb0b8c8, roughness: 0.35, metalness: 0.05 }));
+        pr.mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial(geo.attributes.color ? { vertexColors: true, roughness: 0.8 } : { color: 0xb0b8c8, roughness: 0.35, metalness: 0.05 }));
         pr.scene.add(pr.mesh);
         frame();
       }
@@ -100,6 +101,7 @@
         home = sec.parentElement; homeNext = sec.nextSibling;
         const host = document.getElementById('bd-controls');
         host.innerHTML = '';
+        homeDisp = sec.style.display;
         sec.style.display = '';          // the section may be tab-hidden in the panel
         host.appendChild(sec);
         document.getElementById('bd-title').textContent = cfg.title;
@@ -113,7 +115,7 @@
       function close() {
         if (!openKey) return;
         const sec = document.getElementById(CFG[openKey].section);
-        if (sec && home) home.insertBefore(sec, homeNext);   // put it back where it lives
+        if (sec && home) { sec.style.display = homeDisp; home.insertBefore(sec, homeNext); }   // put it back as it was
         document.getElementById('bd-backdrop').classList.remove('open');
         document.getElementById('bd-dialog').classList.remove('open');
         setPreviewGeometry(null);

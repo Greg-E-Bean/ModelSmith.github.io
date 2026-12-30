@@ -1,8 +1,15 @@
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //   Self-contained BSP CSG engine (Evan Wallace csg.js algorithm, adapted).
-  //   No CDN dependency — deterministic union / subtract / intersect on
-  //   THREE.BufferGeometry via world matrices.
+  //   Boolean engine: union / subtract / intersect on THREE meshes.
+  //
+  //   Two solvers behind one interface:
+  //    • Manifold (js/vendor/manifold, WebAssembly) — fast, and its result is
+  //      always watertight. Used whenever both inputs are closed solids.
+  //    • A BSP solver (Evan Wallace csg.js algorithm, adapted) — much slower,
+  //      but it accepts meshes with holes or stray faces, e.g. a rough scan.
+  //      Also used if WebAssembly can't load (such as opening index.html from
+  //      disk instead of through a web server).
+  //   Both are local files; nothing here needs a connection.
   // ═══════════════════════════════════════════════════════════════════════════
   (function(){
     const EPS = 1e-5;
@@ -178,25 +185,170 @@
     }
 
 
+    // ── Fast solver ─────────────────────────────────────────────────────
+    let manifold = null;
+    const ready = import('./vendor/manifold/manifold.js')
+      .then(m => m.default())
+      .then(m => { m.setup(); manifold = m; return true; })
+      .catch(e => { console.warn('Fast boolean solver unavailable; using the built-in one.', e); return false; });
+
+    const STRIDE = 8;          // x y z  r g b  u v
+    const WELD = 1e-4;         // mm: corners closer than this are the same point
+
+    // soup -> Manifold, or null if it isn't a closed, outward-facing solid.
+    function toManifold(soup) {
+      const n = soup.P.length / 3;
+      if (!n) return null;
+      const props = new Float32Array(n * STRIDE), tris = new Uint32Array(n);
+      for (let i = 0; i < n; i++) {
+        const o = i * STRIDE, p = i * 3;
+        props[o] = soup.P[p]; props[o + 1] = soup.P[p + 1]; props[o + 2] = soup.P[p + 2];
+        props[o + 3] = soup.C[p]; props[o + 4] = soup.C[p + 1]; props[o + 5] = soup.C[p + 2];
+        props[o + 6] = soup.U[i * 2]; props[o + 7] = soup.U[i * 2 + 1];
+        tris[i] = i;
+      }
+      let solid = null;
+      try {
+        const mesh = new manifold.Mesh({ numProp: STRIDE, vertProperties: props, triVerts: tris });
+        solid = new manifold.Manifold(mesh.merge(WELD));
+        if (solid.volume() > 0) return solid;
+      } catch (e) { /* open or self-inconsistent mesh: the BSP solver takes it */ }
+      if (solid) solid.delete();
+      return null;
+    }
+    function fromManifold(solid) {
+      const m = solid.getMesh(), n = m.triVerts.length, np = m.numProp, v = m.vertProperties;
+      const P = new Float32Array(n * 3), C = new Float32Array(n * 3), U = new Float32Array(n * 2);
+      for (let i = 0; i < n; i++) {
+        const o = m.triVerts[i] * np;
+        for (let k = 0; k < 3; k++) { P[i * 3 + k] = v[o + k]; C[i * 3 + k] = np > 5 ? v[o + 3 + k] : 1; }
+        if (np > 7) { U[i * 2] = v[o + 6]; U[i * 2 + 1] = v[o + 7]; }
+      }
+      return { P, C, U, clean: true };
+    }
+    // Returns a triangle soup, or null when the BSP solver has to do it.
+    function fastOp(op, a, b) {
+      if (!manifold) return null;
+      let A = null, B = null, R = null;
+      try {
+        A = toManifold(a.soup()); if (!A) return null;
+        B = toManifold(b.soup()); if (!B) return null;
+        R = A[op](B);
+        return R.status() === 'NoError' ? fromManifold(R) : null;
+      } catch (e) { console.warn('Fast boolean failed; using the built-in solver.', e); return null; }
+      finally { [A, B, R].forEach(m => { if (m) m.delete(); }); }   // wasm memory isn't garbage-collected
+    }
+
+    // A solid, held as a triangle soup and/or as BSP polygons. Either form is
+    // made from the other the first time it is asked for.
     class CSG {
-      constructor(){ this.polygons=[]; }
-      clone(){ const c=new CSG(); c.polygons=this.polygons.map(p=>p.clone()); return c; }
-      toPolygons(){ return this.polygons; }
-      static fromPolygons(polygons){ const c=new CSG(); c.polygons=polygons; return c; }
-      union(csg){
-        const a=new Node(this.clone().polygons), b=new Node(csg.clone().polygons);
-        a.clipTo(b); b.clipTo(a); b.invert(); b.clipTo(a); b.invert();
-        a.build(b.allPolygons()); return CSG.fromPolygons(a.allPolygons());
+      constructor(){ this._polys = []; this._soup = null; }
+      static fromPolygons(polygons){ const c = new CSG(); c._polys = polygons; return c; }
+      static fromSoup(soup){ const c = new CSG(); c._polys = null; c._soup = soup; return c; }
+      // Several solids that don't touch, treated as one.
+      static combine(list){
+        const soups = list.map(c => c.soup());
+        const join = (k) => {
+          const out = new Float32Array(soups.reduce((n, s) => n + s[k].length, 0));
+          let o = 0; soups.forEach(s => { out.set(s[k], o); o += s[k].length; });
+          return out;
+        };
+        return CSG.fromSoup({ P: join('P'), C: join('C'), U: join('U'), clean: soups.every(s => s.clean) });
       }
-      subtract(csg){
-        const a=new Node(this.clone().polygons), b=new Node(csg.clone().polygons);
-        a.invert(); a.clipTo(b); b.clipTo(a); b.invert(); b.clipTo(a); b.invert();
-        a.build(b.allPolygons()); a.invert(); return CSG.fromPolygons(a.allPolygons());
+      get polygons(){
+        if (!this._polys) {
+          const { P, C, U } = this._soup, out = [];
+          for (let i = 0; i < P.length / 9; i++) {
+            const p = [0, 1, 2].map(k => { const o = (i * 3 + k) * 3; return new Vec(P[o], P[o + 1], P[o + 2]); });
+            const cr = p[1].minus(p[0]).cross(p[2].minus(p[0]));
+            if (cr.dot(cr) < 1e-16) continue;      // no area, so no usable plane
+            const n = cr.unit();
+            out.push(new Polygon(p.map((q, k) => {
+              const o = i * 3 + k;
+              return new Vertex(q, n.clone(), new Vec(C[o * 3], C[o * 3 + 1], C[o * 3 + 2]), { x: U[o * 2], y: U[o * 2 + 1] });
+            })));
+          }
+          this._polys = out;
+        }
+        return this._polys;
       }
-      intersect(csg){
-        const a=new Node(this.clone().polygons), b=new Node(csg.clone().polygons);
-        a.invert(); b.clipTo(a); b.invert(); a.clipTo(b); b.clipTo(a);
-        a.build(b.allPolygons()); a.invert(); return CSG.fromPolygons(a.allPolygons());
+      soup(){
+        if (!this._soup) {
+          const P = [], C = [], U = [];
+          for (const poly of this._polys) {
+            const vs = poly.vertices;
+            for (let i = 2; i < vs.length; i++) {
+              const tri = [vs[0], vs[i - 1], vs[i]];
+              // Slivers are a normal by-product of BSP splitting, and a common
+              // cause of slicers reporting "non-manifold edges".
+              if (tri[1].pos.minus(tri[0].pos).cross(tri[2].pos.minus(tri[0].pos)).length() < 1e-8) continue;
+              for (const v of tri) { P.push(v.pos.x, v.pos.y, v.pos.z); C.push(v.color.x, v.color.y, v.color.z); U.push(v.uv.x, v.uv.y); }
+            }
+          }
+          this._soup = { P, C, U, clean: false };
+        }
+        return this._soup;
+      }
+      // Is this a closed solid the fast solver will accept?
+      get isFastReady(){ const m = manifold && toManifold(this.soup()); if (m) m.delete(); return !!m; }
+      get triangleCount(){ return this.soup().P.length / 9; }
+      volume(){
+        const { P } = this.soup(); let v = 0;
+        for (let i = 0; i < P.length; i += 9) {
+          v += P[i] * (P[i+4] * P[i+8] - P[i+5] * P[i+7]) + P[i+1] * (P[i+5] * P[i+6] - P[i+3] * P[i+8]) + P[i+2] * (P[i+3] * P[i+7] - P[i+4] * P[i+6]);
+        }
+        return Math.abs(v / 6);
+      }
+
+      // Cut with a flat plane: { front, back }, both closed. front is the side the
+      // normal points to. Returns null if this isn't a closed solid (or the fast
+      // solver isn't loaded). `color` paints the new faces.
+      split(normal, point, color){
+        if (!manifold) return null;
+        const A = toManifold(this.soup()); if (!A) return null;
+        let B = null, F = null, K = null;
+        try {
+          // a slab with one face on the plane, comfortably bigger than the solid
+          const P = this.soup().P; let r = 1;
+          for (let i = 0; i < P.length; i += 3) r = Math.max(r, Math.hypot(P[i] - point.x, P[i + 1] - point.y, P[i + 2] - point.z));
+          r = r * 2 + 1;
+          const u = new THREE.Vector3(Math.abs(normal.x) > 0.9 ? 0 : 1, Math.abs(normal.x) > 0.9 ? 1 : 0, 0);
+          u.addScaledVector(normal, -u.dot(normal)).normalize();
+          const v = new THREE.Vector3().crossVectors(normal, u);
+          const at = (i) => point.clone().addScaledVector(u, i & 1 ? r : -r).addScaledVector(v, i & 2 ? r : -r).addScaledVector(normal, i & 4 ? r : 0);
+          const S = { P: [], C: [], U: [] }, c = color || { r: 1, g: 1, b: 1 };
+          [[0,2,1],[1,2,3],[4,5,6],[5,7,6],[0,1,4],[1,5,4],[2,6,3],[3,6,7],[0,4,2],[2,4,6],[1,3,5],[3,7,5]].forEach(t => t.forEach(i => {
+            const p = at(i), t2 = CSG._triplanarUV(p, normal);
+            S.P.push(p.x, p.y, p.z); S.C.push(c.r, c.g, c.b); S.U.push(t2.x, t2.y);
+          }));
+          B = toManifold(S); if (!B) return null;
+          F = A.intersect(B); K = A.subtract(B);
+          if (F.status() !== 'NoError' || K.status() !== 'NoError') return null;
+          return { front: CSG.fromSoup(fromManifold(F)), back: CSG.fromSoup(fromManifold(K)) };
+        } catch (e) { console.warn('Fast cut failed; using the built-in one.', e); return null; }
+        finally { [A, B, F, K].forEach(m => { if (m) m.delete(); }); }
+      }
+
+      union(csg){ return this._op('add', csg); }
+      subtract(csg){ return this._op('subtract', csg); }
+      intersect(csg){ return this._op('intersect', csg); }
+      _op(op, csg){
+        const fast = fastOp(op, this, csg);
+        return fast ? CSG.fromSoup(fast) : this._bsp(op, csg);
+      }
+      _bsp(op, csg){
+        const tree = (c) => new Node(c.polygons.map(p => p.clone()));
+        const a = tree(this), b = tree(csg);
+        if (op === 'intersect') { a.invert(); b.clipTo(a); b.invert(); a.clipTo(b); b.clipTo(a); }
+        else {
+          if (op === 'subtract') a.invert();
+          a.clipTo(b); b.clipTo(a); b.invert(); b.clipTo(a); b.invert();
+        }
+        // The two clipped surfaces together ARE the result. (Textbook csg.js
+        // inserts b into a's tree here, which only cuts it up further.)
+        const out = a.allPolygons().concat(b.allPolygons());
+        if (op !== 'add') out.forEach(p => p.flip());
+        return CSG.fromPolygons(out);
       }
 
       // ── THREE.js bridges ────────────────────────────────────────────
@@ -217,52 +369,31 @@
       static fromMesh(mesh){
         mesh.updateMatrixWorld(true);
         const geom = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry;
-        const pos = geom.attributes.position;
-        const nrm = geom.attributes.normal;
-        const colAttr = geom.attributes.color;
-        const uvAttr = geom.attributes.uv;
-        const m = mesh.matrixWorld;
-        const nm = new THREE.Matrix3().getNormalMatrix(m);
-        // Fallback colour for meshes with no per-vertex paint: their material's
-        // own solid colour, so a plain coloured solid still carries its colour
-        // through the boolean instead of losing it to whichever object happens
-        // to donate the result's material.
-        let fallback = new Vec(1,1,1);
-        if (!Array.isArray(mesh.material) && mesh.material && mesh.material.color) {
-          const c = mesh.material.color; fallback = new Vec(c.r, c.g, c.b);
-        }
-        const polygons=[];
-        for(let i=0;i<pos.count;i+=3){
-          const verts=[];
-          for(let j=0;j<3;j++){
-            const idx=i+j;
-            const vp=new THREE.Vector3().fromBufferAttribute(pos, idx).applyMatrix4(m);
-            let vn;
-            if(nrm){ vn=new THREE.Vector3().fromBufferAttribute(nrm, idx).applyMatrix3(nm).normalize(); }
-            else { vn=new THREE.Vector3(0,0,1); }
-            const vc = colAttr ? new Vec(colAttr.getX(idx), colAttr.getY(idx), colAttr.getZ(idx)) : fallback;
-            const vuv = uvAttr ? { x: uvAttr.getX(idx), y: uvAttr.getY(idx) } : CSG._triplanarUV(vp, vn);
-            verts.push(new Vertex(new Vec(vp.x,vp.y,vp.z), new Vec(vn.x,vn.y,vn.z), vc, vuv));
+        const pos = geom.attributes.position, nrm = geom.attributes.normal;
+        const col = geom.attributes.color, uv = geom.attributes.uv;
+        const m = mesh.matrixWorld, nm = new THREE.Matrix3().getNormalMatrix(m);
+        // Unpainted meshes carry their material's own colour through the boolean
+        // instead of losing it to whichever object donates the result's material.
+        const mc = !Array.isArray(mesh.material) && mesh.material && mesh.material.color;
+        const base = mc ? [mc.r, mc.g, mc.b] : [1, 1, 1];
+        // A mirrored transform turns the triangles inside out; put them back.
+        const order = m.determinant() < 0 ? [0, 2, 1] : [0, 1, 2];
+        const P = new Float32Array(pos.count * 3), C = new Float32Array(pos.count * 3), U = new Float32Array(pos.count * 2);
+        const v = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], n = new THREE.Vector3(0, 0, 1);
+        let k = 0;
+        for (let i = 0; i + 2 < pos.count; i += 3) {
+          for (let j = 0; j < 3; j++) v[j].fromBufferAttribute(pos, i + order[j]).applyMatrix4(m);
+          for (let j = 0; j < 3; j++, k++) {
+            const idx = i + order[j], q = v[j];
+            P[k * 3] = q.x; P[k * 3 + 1] = q.y; P[k * 3 + 2] = q.z;
+            C[k * 3] = col ? col.getX(idx) : base[0]; C[k * 3 + 1] = col ? col.getY(idx) : base[1]; C[k * 3 + 2] = col ? col.getZ(idx) : base[2];
+            let t;
+            if (uv) t = { x: uv.getX(idx), y: uv.getY(idx) };
+            else { if (nrm) n.fromBufferAttribute(nrm, idx).applyMatrix3(nm).normalize(); t = CSG._triplanarUV(q, n); }
+            U[k * 2] = t.x; U[k * 2 + 1] = t.y;
           }
-          // Skip degenerate triangles — ones with effectively no area.
-          //
-          // This is the single biggest reliability fix in the 3D side. A cone from
-          // three.js has 24 zero-area triangles out of 72: the whole apex is a fan
-          // of slivers collapsing to one point. A BSP solver can't derive a plane
-          // from a triangle with no area, so those slivers produced garbage split
-          // planes that shredded the tree — which is why cones failed at booleans,
-          // why "slice then fillet" lost edges, and why mold generation collapsed
-          // on anything pointed. Dropping them costs nothing (they enclose no
-          // volume and are invisible) and takes cone-vs-cone from 0/3 operations
-          // succeeding to 3/3.
-          const p0 = verts[0].pos, p1 = verts[1].pos, p2 = verts[2].pos;
-          const ux = p1.x - p0.x, uy = p1.y - p0.y, uz = p1.z - p0.z;
-          const wx = p2.x - p0.x, wy = p2.y - p0.y, wz = p2.z - p0.z;
-          const cx = uy * wz - uz * wy, cy = uz * wx - ux * wz, cz = ux * wy - uy * wx;
-          if ((cx*cx + cy*cy + cz*cz) < 1e-16) continue;   // area ~ 0, no usable plane
-          polygons.push(new Polygon(verts));
         }
-        return CSG.fromPolygons(polygons);
+        return CSG.fromSoup({ P, C, U, clean: false });
       }
 
 
@@ -400,29 +531,25 @@
         return { P: nP, C: nC, U: nU, fixed };
       }
 
+      // Fewer triangles for the same shape, to within tol. Returns the geometry
+      // untouched if it isn't a closed solid or the fast solver isn't loaded.
+      static simplify(geometry, tol){
+        const P = geometry.attributes.position.array, n = P.length / 3;
+        const A = manifold && toManifold({ P, C: new Float32Array(n * 3).fill(1), U: new Float32Array(n * 2) }); if (!A) return geometry;
+        let B = null;
+        try {
+          B = A.simplify(tol);
+          const s = fromManifold(B); if (!s.P.length) return geometry;
+          const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(s.P, 3)); return g;
+        } catch (e) { return geometry; } finally { A.delete(); if (B) B.delete(); }
+      }
+
       // Returns a world-space BufferGeometry (caller recenters into a mesh).
       static toGeometry(csg){
-        const positions=[], normals=[], colors=[], uvs=[];
-        for(const poly of csg.polygons){
-          const vs=poly.vertices;
-          for(let i=2;i<vs.length;i++){
-            const tri=[vs[0], vs[i-1], vs[i]];
-            // Skip slivers: near-zero-area triangles are a normal by-product of
-            // BSP plane splitting at boolean seams, and left in they're a common
-            // cause of slicers (e.g. Bambu Studio) flagging "non-manifold edges".
-            const ab = tri[1].pos.minus(tri[0].pos), ac = tri[2].pos.minus(tri[0].pos);
-            if (ab.cross(ac).length() < 1e-8) continue;
-            for(const v of tri){
-              positions.push(v.pos.x, v.pos.y, v.pos.z);
-              normals.push(v.normal.x, v.normal.y, v.normal.z);
-              colors.push(v.color.x, v.color.y, v.color.z);
-              uvs.push(v.uv.x, v.uv.y);
-            }
-          }
-        }
+        const soup = csg.soup();
         const g=new THREE.BufferGeometry();
-        let P = positions, Cc = colors, Uu = uvs;
-        try {
+        let P = soup.P, Cc = soup.C, Uu = soup.U;
+        if (!soup.clean) try {
           // A second pass catches the rare chain where an inserted point
           // itself lands on another long edge.
           for (let pass = 0; pass < 3; pass++) {
@@ -439,6 +566,27 @@
       }
     }
 
+    CSG.ready = ready;                       // resolves once the fast solver has loaded (or failed)
+    CSG.isFast = () => !!manifold;
+    // The same four operations on flat outlines, for the 2D side. Each part is a list
+    // of closed outlines, back to front. Returns outlines, or null without the solver.
+    CSG.flat = (how, parts) => {
+      if (!manifold) return null;
+      const X = manifold.CrossSection, all = parts.map(p => new X(p, 'NonZero'));
+      let r = all[0];
+      const step = (n) => { all.push(n); r = n; };
+      for (let i = 1; i < parts.length; i++) {
+        const b = all[i];
+        if (how === 'unite') step(r.add(b));
+        else if (how === 'subtract') step(r.subtract(b));
+        else if (how === 'intersect') step(r.intersect(b));
+        else { const u = r.add(b), n = r.intersect(b); all.push(u, n); step(u.subtract(n)); }
+      }
+      step(r.simplify(0.03));
+      const out = r.toPolygons().map(c => c.map(p => [p[0], p[1]]));
+      new Set(all).forEach(x => x.delete());
+      return out;
+    };
     window.CSGEngine = CSG;
     window.CSGEngine.triplanarUV = CSG._triplanarUV;
   })();

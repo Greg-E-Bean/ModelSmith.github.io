@@ -9,7 +9,7 @@
       //    heartbeat when nothing is happening, nothing at all when hidden.
       const DISPLAY_KEY = 'modelsmith_display_v1';
       const display = Object.assign(
-        { quality: 'auto', shadows: true, reflections: true, edges: true, hover: true, sizebox: true },
+        { quality: 'auto', shadows: true, reflections: true, edges: true, hover: true, sizebox: true, faults: true },
         (() => { try { return JSON.parse(localStorage.getItem(DISPLAY_KEY) || '{}') || {}; } catch (e) { return {}; } })()
       );
       function saveDisplay() { try { localStorage.setItem(DISPLAY_KEY, JSON.stringify(display)); } catch (e) {} }
@@ -98,12 +98,12 @@
         // shadows something to fall on (on the near-black background they were
         // invisible) and makes the printable area obvious at a glance.
         _plate = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
-          new THREE.MeshBasicMaterial({ color: 0x161a20, depthWrite: true }));
+          new THREE.MeshBasicMaterial({ color: 0x25201d, depthWrite: true }));
         _plate.position.z = -0.06; _plate.renderOrder = -2;
         _plate.raycast = () => {}; _plate.userData.isHelper = true;
         scene.add(_plate);
         _shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
-          new THREE.ShadowMaterial({ opacity: 0.55, depthWrite: false }));
+          new THREE.ShadowMaterial({ opacity: 0.28, depthWrite: false }));
         _shadowCatcher.position.z = -0.03;
         _shadowCatcher.raycast = () => {};
         _shadowCatcher.receiveShadow = true;

@@ -33,7 +33,7 @@
 
       function liftSelection(l) {
         if (!sel || !selBounds || floatSel) return;
-        const { x0, y0, x1, y1 } = selBounds;
+        const { x0, y0, x1, y1 } = selRect();
         const w = x1 - x0 + 1, h = y1 - y0 + 1;
         const c = document.createElement('canvas'); c.width = w; c.height = h;
         const cx2 = c.getContext('2d', { willReadFrequently: true });
@@ -41,14 +41,7 @@
         cx2.drawImage(l.canvas, x0, y0, w, h, 0, 0, w, h);
         const mcv = document.createElement('canvas'); mcv.width = w; mcv.height = h;
         const mx = mcv.getContext('2d');
-        const mimg = mx.createImageData(w, h);
-        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-          if (sel[(y + y0) * W + (x + x0)]) {
-            const i = (y * w + x) * 4;
-            mimg.data[i] = mimg.data[i+1] = mimg.data[i+2] = mimg.data[i+3] = 255;
-          }
-        }
-        mx.putImageData(mimg, 0, 0);
+        mx.drawImage(selMaskToCanvas(), -x0, -y0);
         cx2.globalCompositeOperation = 'destination-in';
         cx2.drawImage(mcv, 0, 0);
         // punch the hole in the layer
@@ -56,7 +49,7 @@
         l.ctx.globalCompositeOperation = 'destination-out';
         l.ctx.drawImage(selMaskToCanvas(), 0, 0);
         l.ctx.restore();
-        floatSel = { canvas: c, x: x0, y: y0, w, h, maskCanvas: mcv };
+        floatSel = { canvas: c, x: x0, y: y0, w, h, maskCanvas: mcv, feather: sel._feather };
         composite();
       }
 
@@ -84,6 +77,7 @@
             if (gx >= 0 && gy >= 0 && gx < W && gy < H) m[gy * W + gx] = 1;
           }
         }
+        m._feather = floatSel.feather;
         selFromMask(m);
       }
 

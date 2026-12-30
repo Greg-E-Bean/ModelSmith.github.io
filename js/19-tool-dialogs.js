@@ -10,7 +10,7 @@
       function open(sectionId, title, runId, applyLabel) {
         const sec = $(sectionId); if (!sec) return;
         if (cur) close();
-        cur = { sectionId, runId };
+        cur = { sectionId, runId, secDisp: sec.style.display };
         home = sec.parentElement; next = sec.nextSibling;
         const body = $('sd-body'); body.innerHTML = '';
         sec.classList.add('sd-hosted'); sec.style.display = '';
@@ -27,13 +27,14 @@
         if (!cur) return;
         const sec = $(cur.sectionId);
         if (cur.hiddenRun) cur.hiddenRun.style.display = cur.runDisp || '';
-        if (sec && home) { sec.classList.remove('sd-hosted'); home.insertBefore(sec, next); }
+        if (sec && home) { sec.classList.remove('sd-hosted'); sec.style.display = cur.secDisp; home.insertBefore(sec, next); }
         $('sd-backdrop').classList.remove('open'); $('sd-dialog').classList.remove('open');
         cur = null; home = null; next = null;
       }
       function apply() {
         if (!cur) return;
         const run = cur.runId && $(cur.runId);
+        if (run && run.disabled) return;
         close();
         if (run) run.click();
       }

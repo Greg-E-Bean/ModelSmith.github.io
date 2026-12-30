@@ -3,11 +3,6 @@
     (function () {
       let scope = 'model', capturing = null;
       const $ = (id) => document.getElementById(id);
-      const pretty = (k) => !k ? '—' : k.split('+').map(p =>
-        p === 'ctrl' ? (navigator.platform.indexOf('Mac') >= 0 ? '\u2318' : 'Ctrl')
-        : p === 'shift' ? 'Shift' : p === 'alt' ? 'Alt'
-        : p === 'escape' ? 'Esc' : p === 'delete' ? 'Del'
-        : p === 'space' ? 'Space' : p.toUpperCase()).join(' + ');
 
       function render() {
         const box = $('keys-detail'); if (!box || !window.Keys) return;
@@ -19,7 +14,7 @@
         hint.className = 'fx-detail-hint';
         hint.textContent = 'Click a shortcut then press the keys you want. Escape cancels, Backspace clears it.';
         box.append(title, hint);
-        Keys.list(scope).forEach(a => {
+        const row1 = (scope, a) => {
           const row = document.createElement('div');
           row.className = 'fx-row';
           const lab = document.createElement('span');
@@ -27,12 +22,19 @@
           const btn = document.createElement('button');
           btn.className = 'mini-btn';
           btn.style.minWidth = '104px';
-          btn.textContent = capturing === a.id ? 'press keys…' : pretty(a.key);
-          if (capturing === a.id) btn.classList.add('primary');
-          btn.onclick = () => { capturing = capturing === a.id ? null : a.id; render(); };
+          const id = scope + ':' + a.id, on = capturing === id;
+          btn.textContent = on ? 'Press a key…' : Keys.pretty(a.key) || '—';
+          if (on) btn.classList.add('primary');
+          btn.onclick = () => { capturing = on ? null : id; msg(''); render(); };
           row.append(lab, btn);
           box.appendChild(row);
-        });
+        };
+        Keys.list(scope).forEach(a => row1(scope, a));
+        if (scope === 'model') {
+          const t = document.createElement('div'); t.className = 'fx-detail-title'; t.style.marginTop = '16px'; t.textContent = 'While drawing a sketch';
+          box.appendChild(t);
+          Keys.list('sketch').forEach(a => row1('sketch', a));
+        }
       }
       function msg(t) { const m = $('keys-msg'); if (m) m.textContent = t || ''; }
 
@@ -42,23 +44,28 @@
         const dlg = $('keys-dialog');
         if (!dlg || !dlg.classList.contains('open')) return;
         if (!capturing) {
-          if (e.key === 'Escape') { close(); }
+          if (e.key === 'Escape') { e.preventDefault(); close(); }
           return;
         }
         e.preventDefault(); e.stopPropagation();
         if (e.key === 'Escape') { capturing = null; msg('Cancelled.'); render(); return; }
-        if (e.key === 'Backspace') { Keys.setBinding(scope, capturing, ''); capturing = null; msg('Cleared.'); render(); return; }
+        if (e.key === 'Backspace') { Keys.setBinding(...capturing.split(':'), ''); capturing = null; msg('Cleared.'); render(); return; }
         // ignore lone modifier presses so a combo can be built up
         if (['Control','Meta','Shift','Alt'].includes(e.key)) return;
         const k = Keys.eventKey(e);
-        const clash = Keys.conflict(scope, capturing, k);
-        Keys.setBinding(scope, capturing, k);
-        msg(clash ? 'Set — note this now also matches "' + clash.label + '".' : 'Saved.');
+        const [sc, id] = capturing.split(':'), clash = Keys.conflict(sc, id, k);
+        // One key, one job: whatever had it before gives it up.
+        if (clash) Keys.setBinding(sc, clash.id, '');
+        Keys.setBinding(sc, id, k);
+        msg(clash ? 'Saved. “' + clash.label + '” no longer has a key.' : 'Saved.');
         capturing = null;
         render();
       }, true);
 
+      window.openShortcuts = open;
       function open() {
+        scope = Keys.scopeNow();
+        document.querySelectorAll('#keys-tabs .fx-item').forEach(x => x.classList.toggle('sel', x.dataset.kscope === scope));
         const b = $('keys-backdrop'), d = $('keys-dialog');
         if (!b || !d) return;
         capturing = null; msg('');
@@ -72,8 +79,6 @@
         capturing = null;
       }
       window.addEventListener('load', () => {
-        const cog = $('keys-open');
-        if (cog) cog.onclick = open;
         const cl = $('keys-close'); if (cl) cl.onclick = close;
         const dn = $('keys-done'); if (dn) dn.onclick = close;
         const bd = $('keys-backdrop'); if (bd) bd.onclick = close;

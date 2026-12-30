@@ -142,17 +142,8 @@
       }
 
       window.msRevealQR2D = function () {
-        const tabBtn = document.querySelector('#paint-tabs button[data-ptab="layers"]');
-        if (tabBtn) tabBtn.click();
-        const sec = document.getElementById('lsub-qr2d');
-        if (sec) sec.classList.add('ms-show');
-        setTimeout(() => {
-          const box = document.getElementById('lsub-qr2d');
-          const head = box && box.querySelector('.lsub-head');
-          if (box && head && !box.classList.contains('open')) head.click();
-          const t = document.getElementById('pqr-text');
-          if (t) t.focus();
-        }, 120);
+        openToolDialog('lsub-qr2d', 'QR code / barcode', 'pqr-go', 'Add as new layer');
+        const t = document.getElementById('pqr-text'); if (t) t.focus();
       };
 
       function wire() {

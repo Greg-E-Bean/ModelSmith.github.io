@@ -183,6 +183,30 @@
         l.ctx.putImageData(img, 0, 0); touch(l);
         composite(); pushHistory(label); renderLayerList(); banner(label + ' applied.');
       }
+      // Runs a filter on the active layer's pixels: inside the selection if there is
+      // one, and as a single undo step. Text becomes pixels, since a filtered
+      // caption can't also be retyped.
+      function onPixels(fn) {
+        const l = active();
+        if (maskEditing && l && l.id === maskEditLayerId) return fn();
+        if (!pixelLayer()) return;
+        if (floatSel) dropSelection();
+        const keep = sel && (() => { const c = document.createElement('canvas'); c.width = W; c.height = H; c.getContext('2d').drawImage(l.canvas, 0, 0); return c; })();
+        const texts = l.texts, paint = l._paint; l.texts = []; l._paint = null;
+        const rev = l._rev; _hold = {};
+        try { fn(); } finally {
+          const label = _hold.label, done = l._rev !== rev; _hold = null;
+          if (keep && done) {
+            const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d');
+            x.drawImage(l.canvas, 0, 0); x.globalCompositeOperation = 'destination-in'; x.drawImage(selMaskToCanvas(), 0, 0);
+            l.ctx.save(); l.ctx.setTransform(1, 0, 0, 1, 0, 0); l.ctx.clearRect(0, 0, W, H); l.ctx.drawImage(keep, 0, 0);
+            l.ctx.globalCompositeOperation = 'destination-out'; l.ctx.drawImage(selMaskToCanvas(), 0, 0);
+            l.ctx.globalCompositeOperation = 'lighter'; l.ctx.drawImage(c, 0, 0); l.ctx.restore(); touch(l);
+          }
+          if (!done) { l.texts = texts; l._paint = paint; }
+          else { composite(); pushHistory(label || 'Filter'); renderLayerList(); }
+        }
+      }
       function invertLayer() {
         filterPixels(d => { for (let i=0;i<d.length;i+=4){ if(d[i+3]===0)continue; d[i]=255-d[i]; d[i+1]=255-d[i+1]; d[i+2]=255-d[i+2]; } }, 'Invert');
       }
@@ -227,52 +251,27 @@
         const l = active(); if (!l) return;
         const tmp = document.createElement('canvas'); tmp.width = W; tmp.height = H;
         const tc = tmp.getContext('2d');
-        tc.filter = 'blur(2px)'; tc.drawImage(l.canvas, 0, 0);
+        const r = Math.max(0.5, parseFloat($('pi-blur-r').value) || 4);
+        tc.filter = `blur(${r}px)`; tc.drawImage(l.canvas, 0, 0);
         l.ctx.clearRect(0,0,W,H); l.ctx.drawImage(tmp, 0, 0);
-        composite(); pushHistory(); renderLayerList(); banner('Blurred.');
+        touch(l); composite(); pushHistory('Blur'); renderLayerList(); banner('Blurred.');
       }
       function flip(horiz) {
         const l = active(); if (!l) return;
+        if (l.kind === 'vector') { if (blockedLayer(l)) return; osel = l.shapes.slice(); flipObjects(horiz); return; }
         const tmp = document.createElement('canvas'); tmp.width = W; tmp.height = H;
         const tc = tmp.getContext('2d');
         tc.translate(horiz ? W : 0, horiz ? 0 : H);
         tc.scale(horiz ? -1 : 1, horiz ? 1 : -1);
         tc.drawImage(l.canvas, 0, 0);
         l.ctx.setTransform(1,0,0,1,0,0);
-        l.ctx.clearRect(0,0,W,H); l.ctx.drawImage(tmp, 0, 0);
-        if (l.kind === 'vector') { l.shapes = []; l.kind = 'raster'; banner('Flipped (vector baked to pixels).'); }
-        composite(); pushHistory(); renderLayerList();
+        l.ctx.clearRect(0,0,W,H); l.ctx.drawImage(tmp, 0, 0); touch(l);
+        composite(); pushHistory('Flipped layer'); renderLayerList();
       }
-
 
       // ── Whole-image operations (Image menu) ────────────────────────────────
       // Crop, trim, rotate and flip apply to every layer (and its mask) at once,
-      // like Photoshop's Image menu. Vector and text layers are baked to pixels
-      // first because their shapes can't follow an arbitrary canvas change.
-      function transformWholeCanvas(nw, nh, draw, label) {
-        if (liveText) commitText();
-        if (floatSel) dropSelection();
-        if (typeof maskEditing !== 'undefined' && maskEditing) { layers.forEach(restoreFromMask); maskEditing = false; syncMaskButton(); }
-        let baked = 0;
-        const conv = (src) => { const t = document.createElement('canvas'); t.width = nw; t.height = nh;
-          const c = t.getContext('2d', { willReadFrequently: true }); c.imageSmoothingEnabled = false; draw(c, src); return t; };
-        layers.forEach(l => {
-          if (l.kind === 'group') return;
-          if ((l.shapes && l.shapes.length) || (l.texts && l.texts.length)) { baked++; l.shapes = []; l.texts = []; if (l.kind !== 'raster') l.kind = 'raster'; }
-          l.canvas = conv(l.canvas); l.ctx = l.canvas.getContext('2d', { willReadFrequently: true });
-          if (l.mask) { l.mask = conv(l.mask); l.maskCtx = l.mask.getContext('2d', { willReadFrequently: true }); l._maskRev = (l._maskRev || 0) + 1; }
-        });
-        W = nw; H = nh; view.width = W; view.height = H;
-        sel = null; selBounds = null;
-        if ($('pi-w')) { $('pi-w').value = W; if ($('pi-w-val')) $('pi-w-val').textContent = W + ' px'; }
-        if ($('pi-h')) { $('pi-h').value = H; if ($('pi-h-val')) $('pi-h-val').textContent = H + ' px'; }
-        touchAll(); fitZoom(); composite(); pushHistory(label); renderLayerList();
-        banner(label + ` — canvas is now ${W}×${H}` + (baked ? ` (${baked} vector/text layer${baked > 1 ? 's' : ''} baked to pixels).` : '.'));
-      }
-      function cropToRect(x0, y0, w, h, label) {
-        if (w < 1 || h < 1) return banner('Nothing to crop to.');
-        transformWholeCanvas(w, h, (c, src) => c.drawImage(src, -x0, -y0), label);
-      }
+      // like Photoshop's Image menu. See remakePicture in 16b-adjust-layers.js.
       function imageCropToSelection() {
         if (!sel || !selBounds) return banner('Make a selection first, then Crop to selection.');
         const b = selBounds;
@@ -290,18 +289,19 @@
       function imageRotate(deg) {
         const q = ((deg % 360) + 360) % 360;
         const nw = q === 180 ? W : H, nh = q === 180 ? H : W;
-        transformWholeCanvas(nw, nh, (c, src) => {
+        remakePicture(nw, nh, (c, src) => {
           if (q === 90) { c.translate(nw, 0); c.rotate(Math.PI / 2); }
           else if (q === 270) { c.translate(0, nh); c.rotate(-Math.PI / 2); }
           else { c.translate(nw, nh); c.rotate(Math.PI); }
           c.drawImage(src, 0, 0);
-        }, q === 90 ? 'Rotated 90° clockwise' : q === 270 ? 'Rotated 90° anticlockwise' : 'Rotated 180°');
+        }, (x, y) => q === 90 ? { x: nw - y, y: x } : q === 270 ? { x: y, y: nh - x } : { x: nw - x, y: nh - y }, 1,
+        q === 90 ? 'Turned right' : q === 270 ? 'Turned left' : 'Turned upside down', { turn: q * Math.PI / 180, bakeText: true });
       }
       function imageFlip(horiz) {
-        transformWholeCanvas(W, H, (c, src) => {
+        remakePicture(W, H, (c, src) => {
           if (horiz) { c.translate(W, 0); c.scale(-1, 1); } else { c.translate(0, H); c.scale(1, -1); }
           c.drawImage(src, 0, 0);
-        }, horiz ? 'Flipped canvas horizontally' : 'Flipped canvas vertically');
+        }, (x, y) => horiz ? { x: W - x, y } : { x, y: H - y }, 1, horiz ? 'Flipped left to right' : 'Flipped top to bottom', { mirror: true, bakeText: true });
       }
       // Grow / shrink the selection by a number of pixels (square dilate/erode,
       // done as separable passes so it stays fast on big canvases).
@@ -333,6 +333,7 @@
       function placeImage(f) {
         if (!f) return;
         // Photoshop files: import each PSD layer as its own paint layer.
+        if (/\.svg$/i.test(f.name || '') || f.type === 'image/svg+xml') { placeSVG(f); return; }
         if (/\.psd$/i.test(f.name || '') || f.type === 'image/vnd.adobe.photoshop') {
           placePSD(f);
           return;
@@ -435,12 +436,7 @@
       function flatten() {
         const out = document.createElement('canvas'); out.width = W; out.height = H;
         const c = out.getContext('2d');
-        layers.forEach(l => {
-          if (l.kind === 'group') return;
-          if (!effVisible(l) || effOpacity(l) <= 0) return;
-          c.globalAlpha = effOpacity(l); c.globalCompositeOperation = l.blend || 'source-over';
-          c.drawImage(fxActive(l) ? renderLayerWithFX(l, l.canvas) : l.canvas, 0, 0);
-        });
+        layers.forEach(l => drawLayerTo(c, l));       // the same as on screen, masks and all
         return out;
       }
       function downloadCanvas(cv, name) {

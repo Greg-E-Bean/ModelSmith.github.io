@@ -17,6 +17,31 @@
         }
       }
       function touchAll() { layers.forEach(touch); }
+      // Undo used to decode a picture for every layer at every step, which is why
+      // holding Ctrl+Z showed nothing until you let go. The most recent pixels are
+      // kept ready to draw instead; older steps still come from their picture.
+      const PIXEL_ROOM = (navigator.maxTouchPoints > 1 ? 64 : 192) * 1024 * 1024;
+      const pixels = new Map();           // picture -> canvas, oldest first
+      let pixelBytes = 0;
+      function keepPixels(png, src) {
+        if (pixels.has(png)) return;
+        const size = src.width * src.height * 4;
+        if (size > PIXEL_ROOM / 4) return;
+        const c = document.createElement('canvas'); c.width = src.width; c.height = src.height;
+        c.getContext('2d').drawImage(src, 0, 0);
+        pixels.set(png, c); pixelBytes += size;
+        for (const [k, v] of pixels) { if (pixelBytes <= PIXEL_ROOM) break; pixels.delete(k); pixelBytes -= v.width * v.height * 4; }
+      }
+      // Hand over the pixels of a stored picture: at once if they're to hand.
+      function withPixels(png, then) {
+        const hit = pixels.get(png);
+        if (hit) { then(hit); return; }
+        const img = new Image();
+        img.onload = () => { keepPixels(png, img); then(img); };
+        img.onerror = () => then(null);
+        img.src = png;
+      }
+
       function layerPNG(l) {
         if (l._pngRev === l._rev && l._png != null) return l._png;
         // While a mask is being edited, l.canvas points at the mask — the real
@@ -26,23 +51,27 @@
         if (!l._realCanvas && l.texts && l.texts.length && l._paint) src = l._paint;
         l._png = src.toDataURL();
         l._pngRev = l._rev || 0;
+        keepPixels(l._png, src);
         return l._png;
       }
 
+      const maskPNG = (l) => { const png = l.mask.toDataURL(); keepPixels(png, l.mask); return png; };
+      const copyOf = (v) => v ? JSON.parse(JSON.stringify(v)) : v;
+
       function snapshot() {
         return {
-          W, H, activeId,
+          W, H, activeId, guides: copyOf(guides),
           layers: layers.map(l => {
             if (l.kind === 'group') {
               return { id: l.id, name: l.name, visible: l.visible, opacity: l.opacity,
-                       kind: 'group', collapsed: !!l.collapsed };
+                       kind: 'group', collapsed: !!l.collapsed, locked: !!l.locked };
             }
             return {
               id: l.id, name: l.name, visible: l.visible, opacity: l.opacity,
-              blend: l.blend, kind: l.kind, groupId: l.groupId || null,
+              blend: l.blend, kind: l.kind, groupId: l.groupId || null, clip: !!l.clip, locked: !!l.locked, adj: copyOf(l.adj) || null,
               shapes: JSON.parse(JSON.stringify(l.shapes || [])),
               texts: JSON.parse(JSON.stringify(l.texts || [])),
-              mask: (l._realCanvas || l.mask) ? (l.mask ? l.mask.toDataURL() : null) : null,
+              mask: l.mask ? maskPNG(l) : null,
               fx: l.fx ? JSON.parse(JSON.stringify(l.fx)) : null,
               data: layerPNG(l)
             };
@@ -52,7 +81,10 @@
       function refreshDocks() {
         if (window.renderSwatchDock) window.renderSwatchDock();
       }
+      let _hold = null;          // while set, steps are gathered into one (see onPixels)
       function pushHistory(label) {
+        if (_hold) { _hold.label = label || _hold.label; return; }
+        clearTimeout(objTimer); objTimer = null;
         try {
           // The tool that triggered this almost always drew on the active layer;
           // bumping it here is the catch-all that keeps the PNG cache honest without
@@ -82,6 +114,7 @@
           dodge: 'Dodged', burn: 'Burned', clone: 'Cloned',
           fill: 'Filled', gradient: 'Gradient', text: 'Added text',
           rect: 'Rectangle', ellipse: 'Ellipse', line: 'Line', pen: 'Path',
+          triangle: 'Triangle', hexagon: 'Hexagon', polygon: 'Polygon', star: 'Star', arrow: 'Arrow',
           vedit: 'Edited points', move: 'Moved layer', selmove: 'Moved selection'
         };
         return nice[tool] || 'Edit';
@@ -101,7 +134,7 @@
         const c = document.createElement('canvas');
         c.width = S; c.height = S;
         const g = c.getContext('2d', { willReadFrequently: true });
-        g.fillStyle = '#12161c'; g.fillRect(0, 0, S, S);
+        g.fillStyle = '#181514'; g.fillRect(0, 0, S, S);
         // Inset the artwork slightly: the canvas is usually square, so without this
         // a change touching a border has nowhere to put its outline and the glow
         // gets clipped against the thumbnail edge.
@@ -231,27 +264,30 @@
       function restore(snap, onReady) {
         const gen = ++restoreGen;   // stale async loads from an earlier restore are dropped
         W = snap.W; H = snap.H;
+        guides = copyOf(snap.guides) || { v: [], h: [] };
         view.width = W; view.height = H; sizeWrap();
-        let pending = snap.layers.length;
-        const done = () => { if (gen === restoreGen && --pending === 0) { composite(); resetThumbBaseline(); if (onReady) onReady(); } };
+        // One extra, so nothing is drawn until every layer below is in place.
+        let pending = snap.layers.length + 1;
+        const done = () => { if (gen === restoreGen && --pending === 0) { composite(); renderLayerList(); syncProps(); resetThumbBaseline(); if (onReady) onReady(); } };
         layers = snap.layers.map(s => {
           if (s.kind === 'group') {
             // Group folder entry — no pixels to load, so count it done immediately.
             const g = makeGroup(s.name);
-            g.id = s.id; g.visible = s.visible; g.opacity = s.opacity; g.collapsed = !!s.collapsed;
-            Promise.resolve().then(done);
+            g.id = s.id; g.visible = s.visible; g.opacity = s.opacity; g.collapsed = !!s.collapsed; g.locked = !!s.locked;
+            done();
             return g;
           }
           const l = makeLayer(s.name, s.kind);
           l.id = s.id; l.visible = s.visible; l.opacity = s.opacity;
-          l.blend = s.blend; l.shapes = s.shapes || []; l.texts = s.texts || [];
-          l.groupId = s.groupId || null;
-          l.fx = s.fx ? Object.assign(defaultFX(), s.fx) : null;
-          const img = new Image();
-          img.onload = () => {
-            if (gen === restoreGen) {
+          l.blend = s.blend;
+          // Copies: editing the layer must not reach back into the saved step.
+          l.shapes = copyOf(s.shapes) || []; l.texts = copyOf(s.texts) || [];
+          l.groupId = s.groupId || null; l.clip = !!s.clip; l.locked = !!s.locked; l.adj = copyOf(s.adj) || null;
+          l.fx = s.fx ? Object.assign(defaultFX(), copyOf(s.fx)) : null;
+          withPixels(s.data, (img) => {
+            if (img && gen === restoreGen) {
               l.ctx.drawImage(img, 0, 0);
-              // decoded pixels are the paint-only base; keep a copy and lay any
+              // these pixels are the paint-only base; keep a copy and lay any
               // editable text objects on top
               if (l.texts && l.texts.length) {
                 l._paint = document.createElement('canvas'); l._paint.width = W; l._paint.height = H;
@@ -260,23 +296,19 @@
               }
             }
             done();
-          };
-          img.onerror = done;
-          img.src = s.data;
+          });
           l._rev = 0; l._pngRev = 0; l._png = s.data;
           if (s.mask) {
             const mm = document.createElement('canvas'); mm.width = W; mm.height = H;
             const mmx = mm.getContext('2d', { willReadFrequently: true });
-            const mImg = new Image();
-            mImg.onload = () => { if (gen === restoreGen) { mmx.drawImage(mImg, 0, 0); composite(); } };
-            mImg.src = s.mask;
+            pending++;
+            withPixels(s.mask, (img) => { if (img && gen === restoreGen) { mmx.drawImage(img, 0, 0); l._maskRev = (l._maskRev || 0) + 1; } done(); });
             l.mask = mm; l.maskCtx = mmx; l._maskRev = (l._maskRev||0)+1; l._maskAlphaRev = -1;
           }
           return l;
         });
         activeId = snap.activeId;
-        renderLayerList();
-        if (!snap.layers.length) { composite(); if (onReady) onReady(); }
+        done();
       }
       // Undo/redo/jump must discard any in-flight state first. A floating selection
       // or live text holds pixels that aren't in the layer yet; restoring underneath
@@ -290,17 +322,38 @@
         exitMaskEdit();
         if (xform) { xform = null; }
         sel = null; selBounds = null; selMoveState = null;
+        osel = []; vSel = null; penPts = []; penHover = null; previewShape = null; polyPts = null; crop = null;
+        if (tool === 'transform' || tool === 'crop') setTool('move');
       }
-      function undo() { if (histIndex > 0) { dropTransient(); histIndex--; restore(history[histIndex]); banner('Undo'); refreshDocks(); if (window.renderHistoryPanel) window.renderHistoryPanel(); } }
-      function redo() { if (histIndex < history.length - 1) { dropTransient(); histIndex++; restore(history[histIndex]); banner('Redo'); if (window.renderHistoryPanel) window.renderHistoryPanel(); } }
+      function goToStep(i, msg) {
+        if (drawing) return;                 // finish the stroke first
+        dropTransient();
+        histIndex = i;
+        restore(history[i]); saveSoon();
+        banner(msg); refreshDocks();
+        if (window.renderHistoryPanel) window.renderHistoryPanel();
+      }
+      // A nudge or a slider is recorded a moment later. Record it now, so undo
+      // steps back over it rather than past it.
+      function flushPending() {
+        if (!objTimer && !nudgeTimer) return;
+        clearTimeout(nudgeTimer); nudgeTimer = null;
+        pushHistory('Moved or changed'); renderLayerList();
+      }
+      function undo() {
+        flushPending();
+        if (histIndex <= 0) return banner('Nothing to undo.');
+        goToStep(histIndex - 1, 'Undone: ' + (history[histIndex].label || 'last change'));
+      }
+      function redo() {
+        flushPending();
+        if (histIndex >= history.length - 1) return banner('Nothing to redo.');
+        goToStep(histIndex + 1, 'Redone: ' + (history[histIndex + 1].label || 'last change'));
+      }
 
       // Jump to any step. Later steps stay reachable until a new edit replaces them.
       function jumpToStep(i) {
         if (i < 0 || i >= history.length || i === histIndex) return;
-        dropTransient();
-        histIndex = i;
-        restore(history[i]);
-        if (window.renderHistoryPanel) window.renderHistoryPanel();
-        banner(history[i].label || 'Jumped');
+        goToStep(i, history[i].label || 'Jumped');
       }
 

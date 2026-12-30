@@ -68,16 +68,16 @@
 
       let pushDir = 'pull';   // 'pull' = extrude along +normal, 'push' = along -normal
 
-      // Solid-fillet edge selection state
+      // Edge rounding (see 07 and 09)
       let filletState = {
-        mesh: null,          // the mesh whose edges we're picking
-        edges: [],           // detected feature edges [{a:Vec3, b:Vec3, faceN1, faceN2, key}]
-        picked: new Set(),   // indices into edges[] that are selected
-        hovered: -1,         // index of edge under the cursor
-        lineGroup: null,     // THREE.Group holding highlight lines
-        highlightMat: null,
-        pickMat: null,
-        hoverMat: null
+        mesh: null, topo: null,   // the solid being worked on and its analysed edges
+        edges: [],                // = topo.edges
+        picked: new Set(),        // indices into edges[]
+        hovered: -1, hoverSet: null,
+        profile: 'round',         // or 'chamfer'
+        max: 0,                   // largest size that fits the picks
+        preview: null,            // { mesh, of, geo, key } while a result is being shown
+        lineGroup: null
       };
 
       let paintMode = 'brush';        // 'brush' = freehand radius paint, 'face' = flood one face, 'object' = whole mesh
@@ -114,12 +114,12 @@
         THREE.Euler.DefaultOrder = 'ZYX';
 
         const container = document.getElementById('bld-viewport');
-        scene = new THREE.Scene(); scene.background = new THREE.Color(0x0d0f12);
+        scene = new THREE.Scene(); scene.background = new THREE.Color(0x1f1c1a);
         // Soft vertical backdrop (lighter at the horizon) instead of a flat void.
         try {
           const bgc = document.createElement('canvas'); bgc.width = 4; bgc.height = 256;
           const bx = bgc.getContext('2d'); const gr = bx.createLinearGradient(0, 0, 0, 256);
-          gr.addColorStop(0, '#0a0c10'); gr.addColorStop(0.55, '#141920'); gr.addColorStop(1, '#0d1014');
+          gr.addColorStop(0, '#2b2623'); gr.addColorStop(1, '#171413');
           bx.fillStyle = gr; bx.fillRect(0, 0, 4, 256);
           const bt = new THREE.CanvasTexture(bgc); bt.magFilter = THREE.LinearFilter; bt.minFilter = THREE.LinearFilter;
           scene.background = bt;
@@ -218,6 +218,9 @@
             }
           }
         });
+        // Softer reds, greens and blues than the stock arrows
+        const tone = { ff0000: 0xd8584f, '00ff00': 0x6fae52, '0000ff': 0x4b86cf, ffff00: 0xd9a441, '00ffff': 0x9aa3ab, ff00ff: 0x9aa3ab };
+        transformControl.traverse(o => { const c = o.material && o.material.color; if (c && tone[c.getHexString()] !== undefined) c.setHex(tone[c.getHexString()]); });
         scene.add(transformControl);
 
         const ambLight = new THREE.AmbientLight(0xffffff, 0.5); scene.add(ambLight);
@@ -226,13 +229,16 @@
 
         // The build plate is the horizontal (X/Y) plane at Z=0. GridHelper is
         // authored lying flat in the X/Z plane by default, so tip it up onto X/Y.
-        grid = new THREE.GridHelper(300, 30, 0xc2895f, 0x262b34); scene.add(grid);
+        grid = new THREE.GridHelper(300, 30, 0x7d5a44, 0x3d3530); scene.add(grid);
         grid.rotation.x = Math.PI / 2;
         grid.material.opacity = 0.5; grid.material.transparent = true;
         currentGridSize = 300;
 
-        const pMat = new THREE.MeshBasicMaterial({ color: 0x3d8ef5, wireframe: true, transparent: true, opacity: 0.1, side: THREE.DoubleSide });
+        const pMat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, visible: false });   // only there to be tapped
         activeSketch.gridVisual = new THREE.Mesh(new THREE.PlaneGeometry(200, 200, 20, 20), pMat);
+        const sketchGrid = new THREE.GridHelper(200, 20, 0xa9c4e4, 0x86a3c6);
+        sketchGrid.rotation.x = Math.PI / 2; sketchGrid.material.transparent = true; sketchGrid.material.opacity = 0.45; sketchGrid.raycast = () => {};
+        activeSketch.gridVisual.add(sketchGrid);
         activeSketch.gridVisual.visible = false; scene.add(activeSketch.gridVisual);
         scene.add(activeSketch.visualizerGroup);
 
@@ -284,13 +290,15 @@
           const secs = Math.round((Date.now() - (savedSession.savedAt||Date.now()))/1000);
           const when = secs < 90 ? 'a moment ago' : secs < 3600 ? `about ${Math.round(secs/60)} minutes ago` : `about ${Math.round(secs/3600)} hours ago`;
           setTimeout(() => {
-            if (confirm(`ModelSmith found an unsaved session from ${when} (${savedSession.objects.length} object${savedSession.objects.length!==1?'s':''}).\n\nRestore it?`)) {
-              restoreSession(savedSession);
-            } else {
-              // keep it on disk until they actually build something new, so a
-              // mis-tap doesn't lose their work permanently.
-            }
-            updateSessionStatus();
+            // Autosave may have run while we waited, if they started building straight away.
+            if (_sessionTouched) return;
+            const n = savedSession.objects.length;
+            // Saying no keeps it on disk until something new is built, so a mis-tap
+            // doesn't lose the work for good.
+            msAsk({ title: 'Carry on where you left off?', text: `Your last session was saved ${when}, with ${n} part${n !== 1 ? 's' : ''} on the plate.`, yes: 'Restore it', no: 'Start fresh' }).then(yes => {
+              if (yes && !_sessionTouched) restoreSession(savedSession);
+              updateSessionStatus();
+            });
           }, 400);
         }
         }
@@ -353,7 +361,7 @@
       //    heartbeat when nothing is happening, nothing at all when hidden.
       const DISPLAY_KEY = 'modelsmith_display_v1';
       const display = Object.assign(
-        { quality: 'auto', shadows: true, reflections: true, edges: true, hover: true, sizebox: true },
+        { quality: 'auto', shadows: true, reflections: true, edges: true, hover: true, sizebox: true, faults: true },
         (() => { try { return JSON.parse(localStorage.getItem(DISPLAY_KEY) || '{}') || {}; } catch (e) { return {}; } })()
       );
       function saveDisplay() { try { localStorage.setItem(DISPLAY_KEY, JSON.stringify(display)); } catch (e) {} }
@@ -442,12 +450,12 @@
         // shadows something to fall on (on the near-black background they were
         // invisible) and makes the printable area obvious at a glance.
         _plate = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
-          new THREE.MeshBasicMaterial({ color: 0x161a20, depthWrite: true }));
+          new THREE.MeshBasicMaterial({ color: 0x25201d, depthWrite: true }));
         _plate.position.z = -0.06; _plate.renderOrder = -2;
         _plate.raycast = () => {}; _plate.userData.isHelper = true;
         scene.add(_plate);
         _shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(1, 1),
-          new THREE.ShadowMaterial({ opacity: 0.55, depthWrite: false }));
+          new THREE.ShadowMaterial({ opacity: 0.28, depthWrite: false }));
         _shadowCatcher.position.z = -0.03;
         _shadowCatcher.raycast = () => {};
         _shadowCatcher.receiveShadow = true;
@@ -766,7 +774,7 @@
           row('Volume', `${volCm3.toFixed(2)} cm³`) +
           row('Surface area', `${(r.area / 100).toFixed(1)} cm²`) +
           row('Triangles', r.tris.toLocaleString()) +
-          row('Watertight', r.open ? `No — ${r.open} open edge${r.open > 1 ? 's' : ''} (try Repair mesh)` : 'Yes', r.open ? 'warn' : 'ok') +
+          row('Watertight', r.open ? `No — ${r.open} open edge${r.open > 1 ? 's' : ''} (try Fix model)` : 'Yes', r.open ? 'warn' : 'ok') +
           '<div class="mi-sep"></div>' +
           row('Solid weight', `${(volCm3 * dens).toFixed(1)} g`) +
           row('Estimated print', `${grams.toFixed(1)} g · ${metres.toFixed(2)} m`, 'hi');
@@ -801,9 +809,11 @@
       };
 
       let _emptyCard = null;
+      let _emptyClosed = false;       // closed with its ✕: stays away until the next start
       function syncEmptyState() {
         if (!_emptyCard) return;
-        const empty = !objects.length && currentMode !== 'sketching';
+        if (_emptyClosed && !msLayout.isOn('start')) _emptyClosed = false;   // so View can bring it back
+        const empty = !_emptyClosed && activeTool === 'select' && !objects.length && currentMode !== 'sketching';
         if (_emptyCard._shown !== empty) { _emptyCard._shown = empty; _emptyCard.classList.toggle('show', empty); }
       }
       function setupTools3D() {
@@ -812,12 +822,21 @@
         _emptyCard.className = 'ms-empty';
         _emptyCard.innerHTML = '<div class="me-card"><b>Start a model</b><span>Add a shape, bring in a scan, or sketch a profile.</span>' +
           '<div class="me-row"><button data-me="box">Cube</button><button data-me="cylinder">Cylinder</button><button data-me="sphere">Sphere</button></div>' +
-          '<div class="me-row"><button data-me="import">Import STL / OBJ…</button><button data-me="sketch" class="me-adv">Sketch</button></div>' +
-          '<div class="me-tip">Tip: press <kbd>Ctrl K</kbd> to search every command.</div></div>';
+          '<div class="me-row"><button data-me="import">Import STL / OBJ…</button><button data-me="sketch">Sketch</button><button data-me="more">More shapes…</button></div>' +
+          '<div class="me-tip">Tip: press <kbd>Ctrl K</kbd> to search every command.</div>' +
+          '<label class="hud-check me-never"><input type="checkbox">Don’t show this again</label>' +
+          '<button class="me-x" title="Close and start with a blank screen" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>';
         _emptyCard.addEventListener('pointerdown', e => e.stopPropagation());
-        _emptyCard.querySelectorAll('button').forEach(b => b.onclick = () => {
+        _emptyCard.querySelector('.me-x').onclick = () => { _emptyClosed = true; syncEmptyState(); };
+        _emptyCard.querySelector('.me-never input').onchange = (e) => {
+          e.target.checked = false;      // clean for when it is switched back on
+          msLayout.set('start', false);
+          banner('Blank screen from now on. View > “Start a model” card brings it back.');
+        };
+        _emptyCard.querySelectorAll('[data-me]').forEach(b => b.onclick = () => {
           const k = b.dataset.me;
           if (k === 'import') { const z = document.getElementById('bld-dropzone'); if (z) z.click(); }
+          else if (k === 'more') document.getElementById('tool-add').click();
           else if (k === 'sketch') { const t = document.getElementById('tool-sketch'); if (t) t.click(); }
           else { const pb = document.querySelector('.bld-prim[data-prim="' + k + '"]'); if (pb) pb.click(); }
         });
@@ -847,17 +866,6 @@
         wireModelInfo();
         const vp = document.getElementById('bld-viewport');
         vp.addEventListener('pointerdown', onLayFlatPointer, { capture: true });
-        window.addEventListener('keydown', e => {
-          if (e.key === 'Escape' && _layFlatArmed) { disarmLayFlat('Lay flat cancelled.'); return; }
-          const t = e.target;
-          if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-          const pa = document.getElementById('paint-app');
-          if (pa && pa.style.display !== 'none') return;
-          if (!window.Keys || currentMode === 'sketching') return;
-          const map = { viewFront: 'front', viewRight: 'right', viewTop: 'top', viewIso: 'iso' };
-          for (const id in map) if (Keys.is('model', id, e)) { e.preventDefault(); setStandardView(map[id]); return; }
-          if (Keys.is('model', 'sectionView', e)) { e.preventDefault(); openSectionPanel(); }
-        });
       }
 
       // Display settings dialog (View → Display…)
@@ -952,12 +960,24 @@
           const e2 = Math.max(b.lengthSq(), c.lengthSq(), b.distanceToSquared(c));
           b.cross(c);
           const L = b.length(); if (L < 1e-10) continue;
-          if (L / e2 < 2e-3) thin[t] = 1;
+          if (isNeedle(L, e2)) thin[t] = 1;
           b.divideScalar(L); tn[t * 3] = b.x; tn[t * 3 + 1] = b.y; tn[t * 3 + 2] = b.z; valid[t] = 1;
         }
         const out = [];
         const dotT = (p, q) => tn[p * 3] * tn[q * 3] + tn[p * 3 + 1] * tn[q * 3 + 1] + tn[p * 3 + 2] * tn[q * 3 + 2];
         const edges = new Map();
+        const near = new Map(), over = new Map();        // needles: who is next to them
+        if (thin.some(v => v)) {
+          const link = (t, o, len) => { if (thin[t]) { if (!near.has(t)) near.set(t, []); near.get(t).push([o, len]); } };
+          for (let t = 0; t < triN; t++) if (valid[t]) for (let e = 0; e < 3; e++) {
+            const p = tv[t * 3 + e], q = tv[t * 3 + (e + 1) % 3], k = p < q ? p * 4194304 + q : q * 4194304 + p, o = over.get(k);
+            if (o === undefined) { over.set(k, t); continue; }
+            if (!thin[t] && !thin[o]) continue;
+            const len = Math.hypot(vx[p * 3] - vx[q * 3], vx[p * 3 + 1] - vx[q * 3 + 1], vx[p * 3 + 2] - vx[q * 3 + 2]);
+            link(t, o, len); link(o, t, len);
+          }
+          settleNeedles(near.keys(), t => near.get(t), dotT, (t, o) => { for (let k = 0; k < 3; k++) tn[t * 3 + k] = tn[o * 3 + k]; thin[t] = 0; });
+        }
         for (let t = 0; t < triN; t++) {
           if (!valid[t]) continue;
           for (let e = 0; e < 3; e++) {
@@ -1021,9 +1041,9 @@
       window.__featureEdges = featureEdgePositions;
 
       const edgeGroup = new THREE.Group(); edgeGroup.userData.isHelper = true;
-      const _edgeMat      = new THREE.LineBasicMaterial({ color: 0x07080a, transparent: true, opacity: 0.55 });
-      const _edgeMatSel   = new THREE.LineBasicMaterial({ color: 0x2dd4a0, transparent: true, opacity: 1.0 });
-      const _edgeMatHover = new THREE.LineBasicMaterial({ color: 0x9cc4ff, transparent: true, opacity: 0.9 });
+      const _edgeMat      = new THREE.LineBasicMaterial({ color: 0x2b2521, transparent: true, opacity: 0.9 });
+      const _edgeMatSel   = new THREE.LineBasicMaterial({ color: 0xf08a3c, transparent: true, opacity: 1.0 });
+      const _edgeMatHover = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 });
       const _edgeCache = new Map();   // mesh uuid -> { lines, key, seenKey, since }
       let _edgeBuildsThisFrame = 0;
 
@@ -1044,6 +1064,7 @@
             if (!m.isMesh || !m.geometry || !m.visible) return;
             const mat = Array.isArray(m.material) ? m.material[0] : m.material;
             if (!mat || mat.wireframe) return;           // x-rayed / wire display
+            if (filletState.preview && filletState.preview.of === m) return;   // its stand-in has its own
             const pa = m.geometry.attributes.position; if (!pa) return;
             if (meshTriCount(m) > limit) return;
             // Nudge the surface back a hair so the outline wins the depth test.
@@ -1058,7 +1079,8 @@
               const stable = !e.lines || now - e.since > 220;
               if (stable && _edgeBuildsThisFrame < 1) {
                 _edgeBuildsThisFrame++;
-                const arr = featureEdgePositions(m.geometry, 32);
+                creaseNormals(m.geometry, CREASE_DEG);
+                const arr = featureEdgePositions(m.geometry, CREASE_DEG);
                 const g = new THREE.BufferGeometry();
                 g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
                 if (e.lines) { e.lines.geometry.dispose(); e.lines.geometry = g; }
@@ -1102,7 +1124,7 @@
         if (o === _hovered) return;
         const prev = _hovered; _hovered = o;
         if (prev && !selected.includes(prev) && prev.parent) setEmissive(prev, 0x000000);
-        if (o && !selected.includes(o) && !_xrayOrig.has(o.uuid)) setEmissive(o, 0x10202c);
+        if (o && !selected.includes(o) && !_xrayOrig.has(o.uuid)) setEmissive(o, 0x141414);
         renderer.domElement.style.cursor = o ? 'pointer' : '';
         _needsRender = true;
       }
@@ -1125,7 +1147,7 @@
         const hit = _hoverRay.intersectObjects(targets, true)[0];
         const h = hit ? hoverRoot(hit.object) : null;
         // A selection change resets highlights, so re-assert the hover tint.
-        if (h && h === _hovered && !selected.includes(h) && !_xrayOrig.has(h.uuid)) setEmissive(h, 0x10202c);
+        if (h && h === _hovered && !selected.includes(h) && !_xrayOrig.has(h.uuid)) setEmissive(h, 0x141414);
         setHovered(h);
       }
 
@@ -1160,6 +1182,89 @@
       window.addEventListener('pointerdown', () => { _camTween = null; }, { capture: true });
       window.addEventListener('wheel', () => { _camTween = null; }, { capture: true, passive: true });
 
+      // ── Lines with real thickness ───────────────────────────────────────────
+      // Browsers draw ordinary WebGL lines one pixel wide whatever width is asked
+      // for, which is why sketches and picked edges were so hard to see. This
+      // draws each segment as a flat strip a set number of pixels wide.
+      const _fatVert = `
+        uniform vec2 res; uniform float width; uniform float pull;
+        attribute vec3 iA; attribute vec3 iB;
+        void main() {
+          vec4 a = modelViewMatrix * vec4(iA, 1.0), b = modelViewMatrix * vec4(iB, 1.0);
+          float n = -0.01;                                   // keep both ends in front of the camera
+          if (a.z > n && b.z > n) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+          if (a.z > n) a = mix(a, b, (a.z - n) / (a.z - b.z)); else if (b.z > n) b = mix(b, a, (b.z - n) / (b.z - a.z));
+          vec4 ca = projectionMatrix * a, cb = projectionMatrix * b;
+          vec2 pa = ca.xy / ca.w * res, pb = cb.xy / cb.w * res;
+          vec2 d = pb - pa; float l = length(d); d = l > 0.001 ? d / l : vec2(1.0, 0.0);
+          vec4 c = position.x < 0.5 ? ca : cb;
+          vec2 off = (vec2(-d.y, d.x) * position.y + d * (position.x < 0.5 ? -0.35 : 0.35)) * width;
+          c.xy += off / res * c.w;
+          // Sit a hair nearer the camera than the surface. Measured as a share of the
+          // distance, so edges round the back never show through at the corners.
+          vec4 v = position.x < 0.5 ? a : b; v.xyz *= 1.0 - pull; v = projectionMatrix * v;
+          c.z = v.z / v.w * c.w;
+          gl_Position = c;
+        }`;
+      const _fatFrag = 'uniform vec3 color; uniform float opacity; void main() { gl_FragColor = vec4(color, opacity); }';
+      // positions: flat list, two points per segment. Options: color, width (px),
+      // opacity, onTop (ignore what's in front), order.
+      function fatLines(positions, o) {
+        const g = new THREE.InstancedBufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute([0, -1, 0, 1, -1, 0, 1, 1, 0, 0, 1, 0], 3));
+        g.setIndex([0, 1, 2, 0, 2, 3]);
+        const buf = new THREE.InstancedInterleavedBuffer(positions instanceof Float32Array ? positions : new Float32Array(positions), 6, 1);
+        g.setAttribute('iA', new THREE.InterleavedBufferAttribute(buf, 3, 0));
+        g.setAttribute('iB', new THREE.InterleavedBufferAttribute(buf, 3, 3));
+        g.instanceCount = buf.count;
+        const mat = new THREE.ShaderMaterial({
+          uniforms: { res: { value: new THREE.Vector2(1, 1) }, width: { value: 1 }, pull: { value: o.onTop ? 0 : 0.0008 }, color: { value: new THREE.Color(o.color) }, opacity: { value: o.opacity == null ? 1 : o.opacity } },
+          vertexShader: _fatVert, fragmentShader: _fatFrag, transparent: true, depthTest: !o.onTop, depthWrite: false, side: THREE.DoubleSide
+        });
+        const mesh = new THREE.Mesh(g, mat);
+        mesh.frustumCulled = false; mesh.raycast = () => {}; mesh.renderOrder = o.order || 990;
+        mesh.onBeforeRender = (r) => { r.getDrawingBufferSize(mat.uniforms.res.value); mat.uniforms.width.value = o.width * r.getPixelRatio(); };
+        return mesh;
+      }
+      function emptyGroup(group) {
+        while (group.children.length) {
+          const c = group.children[0]; group.remove(c);
+          c.traverse(x => { if (x.geometry) x.geometry.dispose(); if (x.userData.ownMaterial || (x.material && x.material.isShaderMaterial)) x.material.dispose(); });
+        }
+      }
+      // Finger or mouse? Touch needs a bigger target.
+      const pickPx = (mousePx, touchPx) => (window.matchMedia && matchMedia('(pointer: coarse)').matches) ? touchPx : mousePx;
+
+      // Shade curved surfaces smoothly while keeping real edges crisp: corners of
+      // neighbouring triangles share a direction only when they nearly face the
+      // same way. Shapes stay exactly the same; only the lighting changes.
+      function creaseNormals(geo, deg) {
+        const pos = geo.attributes.position; if (!pos || geo.index || pos.count < 9) return;
+        const p = pos.array, n = pos.count, cosC = Math.cos(deg * Math.PI / 180);
+        const fn = new Float32Array(n), ids = new Int32Array(n), map = new Map();
+        const unit = new Float32Array(n);
+        for (let i = 0; i < n; i += 3) {
+          const o = i * 3, ax = p[o+3]-p[o], ay = p[o+4]-p[o+1], az = p[o+5]-p[o+2], bx = p[o+6]-p[o], by = p[o+7]-p[o+1], bz = p[o+8]-p[o+2];
+          const x = ay*bz-az*by, y = az*bx-ax*bz, z = ax*by-ay*bx, l = Math.hypot(x, y, z) || 1;
+          fn[i] = x; fn[i+1] = y; fn[i+2] = z; unit[i] = x/l; unit[i+1] = y/l; unit[i+2] = z/l;
+        }
+        const corners = [];
+        for (let i = 0; i < n; i++) {
+          const k = Math.round(p[i*3]*1e4) + ',' + Math.round(p[i*3+1]*1e4) + ',' + Math.round(p[i*3+2]*1e4);
+          let id = map.get(k); if (id === undefined) { id = corners.length; map.set(k, id); corners.push([]); }
+          ids[i] = id; corners[id].push(i - i % 3);
+        }
+        const out = new Float32Array(n * 3);
+        for (let i = 0; i < n; i++) {
+          const f = i - i % 3, ux = unit[f], uy = unit[f+1], uz = unit[f+2]; let x = 0, y = 0, z = 0;
+          const near = corners[ids[i]];
+          if (near.length > 200) { x = ux; y = uy; z = uz; }
+          else for (const g of near) if (ux*unit[g] + uy*unit[g+1] + uz*unit[g+2] > cosC) { x += fn[g]; y += fn[g+1]; z += fn[g+2]; }
+          const l = Math.hypot(x, y, z);
+          if (l > 1e-20) { out[i*3] = x/l; out[i*3+1] = y/l; out[i*3+2] = z/l; } else { out[i*3] = ux; out[i*3+1] = uy; out[i*3+2] = uz; }
+        }
+        geo.setAttribute('normal', new THREE.BufferAttribute(out, 3));
+      }
       // ── Size box ───────────────────────────────────────────────────────────
       // A thin box around the selection with its overall W × D × H — the
       // numbers you need for an orthotic, right on the part.
@@ -1169,7 +1274,7 @@
         if (_sizeBox) return;
         const g = new THREE.BufferGeometry();
         g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(24 * 3), 3));
-        _sizeBox = new THREE.LineSegments(g, new THREE.LineDashedMaterial({ color: 0x2dd4a0, dashSize: 1.6, gapSize: 1.2, transparent: true, opacity: 0.75, depthTest: false }));
+        _sizeBox = new THREE.LineSegments(g, new THREE.LineDashedMaterial({ color: 0xe3e5e7, dashSize: 1.6, gapSize: 1.2, transparent: true, opacity: 0.75, depthTest: false }));
         _sizeBox.renderOrder = 998; _sizeBox.raycast = () => {}; _sizeBox.userData.isHelper = true;
         _sizeBox.frustumCulled = false;
         scene.add(_sizeBox);
@@ -1231,6 +1336,7 @@
         scene.updateMatrixWorld();
         syncEdges(now);
         syncSizeBox();
+        syncFaults();
         syncViewCube();
         syncEmptyState();
         if (section.on) syncSection();
@@ -1318,7 +1424,7 @@
       }
 
       function makeGeometryCSGReady(geometry) {
-        let cleanGeo = geometry.toNonIndexed();
+        const cleanGeo = geometry.index ? geometry.toNonIndexed() : geometry.clone();
         for (let attr in cleanGeo.attributes) {
           if (attr !== 'position' && attr !== 'normal' && attr !== 'color' && attr !== 'uv') {
             cleanGeo.deleteAttribute(attr);
@@ -1384,194 +1490,486 @@
         banner(`Resolution increased — now ${Math.round(totalTris/1000)}k triangles.`);
       }
 
-      // ── Mesh repair (weld seams + patch small holes) ─────────────────────────
-      // Booleans (and the thread tool) can leave a hairline gap wherever two
-      // operands met — a boundary loop of triangles that don't quite share
-      // vertices, which slicers report as "open edges" / non-manifold. This is
-      // a best-effort, in-house fix for exactly that: weld near-coincident
-      // vertices back together, drop the degenerate slivers that welding
-      // exposes, then ear-clip any remaining small boundary loops closed.
-      // Unlike Bambu's own repair (an external Windows service that only
-      // understands plain geometry), this runs inside our own pipeline, so
-      // vertex colour rides along untouched.
-      function countOpenEdges(geometry) {
-        const src = geometry.index ? geometry.toNonIndexed() : geometry;
-        const pos = src.attributes.position;
-        const key = i => { const p = pos; return `${p.getX(i).toFixed(4)}_${p.getY(i).toFixed(4)}_${p.getZ(i).toFixed(4)}`; };
-        const map = new Map(); const idx = [];
-        for (let i = 0; i < pos.count; i++) { const k = key(i); let id = map.get(k); if (id === undefined) { id = map.size; map.set(k, id); } idx.push(id); }
-        const edgeCount = new Map();
-        for (let i = 0; i < idx.length; i += 3) {
-          const a = idx[i], b = idx[i+1], c = idx[i+2];
-          [[a,b],[b,c],[c,a]].forEach(([u,v]) => { const k = u+'_'+v; edgeCount.set(k, (edgeCount.get(k)||0)+1); });
-        }
-        let open = 0;
-        for (const k of edgeCount.keys()) {
-          const s = k.split('_'); const rev = s[1]+'_'+s[0];
-          if (!edgeCount.has(rev)) open++;
-        }
-        return open;
-      }
+      // ── Mesh check and repair ───────────────────────────────────────────────
+      // checkMesh() finds what stops a part being a proper solid: holes, seams
+      // that don't meet, faces the wrong way round, parts that are inside out and
+      // extra faces. healMesh() puts those right. Both work in the part's own
+      // space on flat arrays, so big scans stay quick. The buttons and the red
+      // markings are in 06b-fix-model.js.
+      const MESH_CHECK_MAX = 1500000;            // triangles; beyond this a check would stall the app
 
-      // Ear-clip a boundary loop (vertex indices, in the winding order the
-      // surrounding surface leaves them in) into triangles. Works in the
-      // loop's own best-fit plane so slightly non-flat loops still triangulate.
-      function earClipLoop(loopIdx, verts) {
-        const pts3d = loopIdx.map(i => verts[i].p);
-        const normal = new THREE.Vector3();
-        for (let i = 0; i < pts3d.length; i++) {
-          const p = pts3d[i], q = pts3d[(i+1) % pts3d.length];
-          normal.x += (p.y - q.y) * (p.z + q.z);
-          normal.y += (p.z - q.z) * (p.x + q.x);
-          normal.z += (p.x - q.x) * (p.y + q.y);
-        }
-        if (normal.lengthSq() < 1e-12) return [];
-        normal.normalize();
-        const ref = Math.abs(normal.y) < 0.9 ? new THREE.Vector3(0,1,0) : new THREE.Vector3(1,0,0);
-        const u = new THREE.Vector3().crossVectors(ref, normal).normalize();
-        const v = new THREE.Vector3().crossVectors(normal, u);
-        const centre = pts3d.reduce((s,p) => s.add(p), new THREE.Vector3()).multiplyScalar(1/pts3d.length);
-        const pts2d = pts3d.map(p => { const d = p.clone().sub(centre); return { x: d.dot(u), y: d.dot(v) }; });
-
-        const order = loopIdx.map((_, i) => i);
-        const cross2 = (o,a,b) => (a.x-o.x)*(b.y-o.y) - (a.y-o.y)*(b.x-o.x);
-        const pointInTri = (p,a,b,c) => {
-          const d1=cross2(p,a,b), d2=cross2(p,b,c), d3=cross2(p,c,a);
-          const hasNeg=(d1<0)||(d2<0)||(d3<0), hasPos=(d1>0)||(d2>0)||(d3>0);
-          return !(hasNeg && hasPos);
-        };
-        const tris = [];
-        let guard = 0;
-        while (order.length > 3 && guard++ < 2000) {
-          let clipped = false;
-          for (let i = 0; i < order.length; i++) {
-            const i0 = order[(i-1+order.length)%order.length], i1 = order[i], i2 = order[(i+1)%order.length];
-            const a = pts2d[i0], b = pts2d[i1], c = pts2d[i2];
-            if (cross2(a,b,c) <= 0) continue; // reflex corner — not a valid ear
-            let containsOther = false;
-            for (const j of order) {
-              if (j===i0||j===i1||j===i2) continue;
-              if (pointInTri(pts2d[j], a, b, c)) { containsOther = true; break; }
+      // Give points closer than tol the same number.
+      function weldPoints(P, tol) {
+        const n = P.length / 3, cell = tol * 4, ids = new Int32Array(n), V = [];
+        let size = 1024; while (size < n * 2) size *= 2;
+        const head = new Int32Array(size).fill(-1), next = new Int32Array(n);
+        const slot = (x, y, z) => (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) & (size - 1);
+        const near = (f, b) => f - b < 0.25 ? -1 : f - b > 0.75 ? 1 : 0;      // which neighbour cell is within reach
+        let nv = 0;
+        for (let i = 0; i < n; i++) {
+          const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2];
+          const fx = x / cell, fy = y / cell, fz = z / cell, bx = Math.floor(fx), by = Math.floor(fy), bz = Math.floor(fz);
+          const sx = near(fx, bx), sy = near(fy, by), sz = near(fz, bz);
+          let id = -1;
+          for (let k = 0; k < 8 && id < 0; k++) {
+            if ((k & 1 && !sx) || (k & 2 && !sy) || (k & 4 && !sz)) continue;
+            for (let j = head[slot(k & 1 ? bx + sx : bx, k & 2 ? by + sy : by, k & 4 ? bz + sz : bz)]; j >= 0; j = next[j]) {
+              if (Math.abs(V[j * 3] - x) <= tol && Math.abs(V[j * 3 + 1] - y) <= tol && Math.abs(V[j * 3 + 2] - z) <= tol) { id = j; break; }
             }
-            if (containsOther) continue;
-            tris.push([loopIdx[i0], loopIdx[i1], loopIdx[i2]]);
-            order.splice(i, 1);
-            clipped = true;
-            break;
           }
-          if (!clipped) break; // self-intersecting/degenerate loop — leave the hole
+          if (id < 0) { id = nv++; V.push(x, y, z); const h = slot(bx, by, bz); next[id] = head[h]; head[h] = id; }
+          ids[i] = id;
         }
-        if (order.length === 3) tris.push([loopIdx[order[0]], loopIdx[order[1]], loopIdx[order[2]]]);
+        return { ids, V };
+      }
 
-        // Match the surrounding surface's winding: flip any patch triangle
-        // whose face normal opposes the vertex normals it borrows from.
-        return tris.map(([a,b,c]) => {
-          const pa=verts[a].p, pb=verts[b].p, pc=verts[c].p;
-          const faceN = pb.clone().sub(pa).cross(pc.clone().sub(pa));
-          const avgN = verts[a].n.clone().add(verts[b].n).add(verts[c].n);
-          return faceN.dot(avgN) < 0 ? [a,c,b] : [a,b,c];
+      // Calls each(order, from, to) once per edge. order[from..to] are the triangle
+      // corners (triangle * 3 + corner) whose outgoing side lies on that edge.
+      function eachEdge(T, nv, each) {
+        const n = T.length, lo = new Int32Array(n), hi = new Int32Array(n);
+        for (let h = 0; h < n; h++) { const a = T[h], b = T[h % 3 === 2 ? h - 2 : h + 1]; lo[h] = a < b ? a : b; hi[h] = a < b ? b : a; }
+        const sort = (key, from) => {
+          const at = new Int32Array(nv + 1), out = new Int32Array(n);
+          for (let i = 0; i < n; i++) at[key[i] + 1]++;
+          for (let i = 0; i < nv; i++) at[i + 1] += at[i];
+          for (let i = 0; i < n; i++) { const h = from ? from[i] : i; out[at[key[h]]++] = h; }
+          return out;
+        };
+        const order = sort(lo, sort(hi, null));
+        for (let i = 0; i < n;) {
+          let j = i + 1;
+          while (j < n && lo[order[j]] === lo[order[i]] && hi[order[j]] === hi[order[i]]) j++;
+          each(order, i, j); i = j;
+        }
+      }
+      const headOf = (T, h) => T[h % 3 === 2 ? h - 2 : h + 1];
+
+      function joiner(n) {
+        const p = new Int32Array(n); for (let i = 0; i < n; i++) p[i] = i;
+        const find = (a) => { while (p[a] !== a) { p[a] = p[p[a]]; a = p[a]; } return a; };
+        return { find, join: (a, b) => { a = find(a); b = find(b); if (a !== b) p[a] = b; } };
+      }
+      function faceArea(V, a, b, c) {
+        a *= 3; b *= 3; c *= 3;
+        const ux = V[b] - V[a], uy = V[b + 1] - V[a + 1], uz = V[b + 2] - V[a + 2], wx = V[c] - V[a], wy = V[c + 1] - V[a + 1], wz = V[c + 2] - V[a + 2];
+        return Math.hypot(uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx) / 2;
+      }
+
+      // Triangles grouped into pieces joined along edges.
+      function meshPieces(V, T) {
+        const nt = T.length / 3, uf = joiner(nt), openAt = [], nv = V.length / 3;
+        eachEdge(T, nv, (o, i, j) => {
+          let net = 0;
+          for (let k = i; k < j; k++) { net += T[o[k]] < headOf(T, o[k]) ? 1 : -1; if (k > i) uf.join((o[i] / 3) | 0, (o[k] / 3) | 0); }
+          if (net) openAt.push((o[i] / 3) | 0);
+        });
+        const byRoot = new Map(), of = new Int32Array(nt), list = [];
+        for (let t = 0; t < nt; t++) {
+          const r = uf.find(t); let c = byRoot.get(r);
+          if (c === undefined) { c = list.length; byRoot.set(r, c); list.push({ tris: [], area: 0, vol: 0, closed: true, min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] }); }
+          of[t] = c;
+          const q = list[c], a = T[t * 3] * 3, b = T[t * 3 + 1] * 3, d = T[t * 3 + 2] * 3;
+          q.tris.push(t); q.area += faceArea(V, a / 3, b / 3, d / 3);
+          for (const p of [a, b, d]) for (let k = 0; k < 3; k++) { const v = V[p + k]; if (v < q.min[k]) q.min[k] = v; if (v > q.max[k]) q.max[k] = v; }
+          // measured from the first corner of the mesh, to keep the sums small
+          const ax = V[a] - V[0], ay = V[a + 1] - V[1], az = V[a + 2] - V[2], bx = V[b] - V[0], by = V[b + 1] - V[1], bz = V[b + 2] - V[2], cx = V[d] - V[0], cy = V[d + 1] - V[1], cz = V[d + 2] - V[2];
+          q.vol += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6;
+        }
+        openAt.forEach(t => { list[of[t]].closed = false; });
+        return { of, list };
+      }
+
+      // Closed pieces whose faces point into the material. A piece that faces
+      // inwards is right when it is the wall of a hollow inside another piece.
+      function insideOutPieces(V, T, pieces) {
+        const list = pieces.list;
+        if (!list.some(p => p.closed && p.vol < 0)) return [];
+        let work = 0;
+        const around = (p) => {                  // how many times the other pieces wrap round p
+          const s = T[p.tris[0] * 3] * 3, x = V[s], y = V[s + 1], z = V[s + 2];
+          let w = 0;
+          for (const q of list) {
+            if (q === p || !q.closed || x < q.min[0] || x > q.max[0] || y < q.min[1] || y > q.max[1] || z < q.min[2] || z > q.max[2]) continue;
+            if ((work += q.tris.length) > 4e7) return null;
+            for (const t of q.tris) {
+              const a = T[t * 3] * 3, b = T[t * 3 + 1] * 3, c = T[t * 3 + 2] * 3;
+              const ax = V[a] - x, ay = V[a + 1] - y, az = V[a + 2] - z, bx = V[b] - x, by = V[b + 1] - y, bz = V[b + 2] - z, cx = V[c] - x, cy = V[c + 1] - y, cz = V[c + 2] - z;
+              const la = Math.hypot(ax, ay, az), lb = Math.hypot(bx, by, bz), lc = Math.hypot(cx, cy, cz);
+              w += Math.atan2(ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx),
+                la * lb * lc + (ax * bx + ay * by + az * bz) * lc + (bx * cx + by * cy + bz * cz) * la + (cx * ax + cy * ay + cz * az) * lb);
+            }
+          }
+          return w / (2 * Math.PI);
+        };
+        return list.filter(p => {
+          const thin = p.area * 1e-6;
+          if (!p.closed || Math.abs(p.vol) < thin) return false;
+          const w = around(p);
+          return w !== null && (p.vol < 0 ? w < 0.5 : w < -0.5);
         });
       }
 
-      function repairMeshGeometry(geometry, weldEps = 0.01) {
-        const src = geometry.index ? geometry.toNonIndexed() : geometry;
-        const pos = src.attributes.position;
-        const nrm = src.attributes.normal;
-        const col = src.attributes.color;
+      // Turn faces so neighbours agree. The larger area on each surface wins.
+      // Returns which faces need turning, or null when all agree already.
+      function facesToTurn(V, T) {
+        const nt = T.length / 3, nb = new Int32Array(nt * 3).fill(-1);
+        let clash = false;
+        eachEdge(T, V.length / 3, (o, i, j) => {
+          if (j - i !== 2) return;
+          nb[o[i]] = o[i + 1]; nb[o[i + 1]] = o[i];
+          if (T[o[i]] === T[o[i + 1]]) clash = true;
+        });
+        if (!clash) return null;
+        const side = new Int8Array(nt).fill(-1), turn = new Uint8Array(nt);
+        for (let s = 0; s < nt; s++) {
+          if (side[s] >= 0) continue;
+          const seen = [s], area = [0, 0]; side[s] = 0;
+          for (let i = 0; i < seen.length; i++) {
+            const t = seen[i]; area[side[t]] += faceArea(V, T[t * 3], T[t * 3 + 1], T[t * 3 + 2]);
+            for (let h = t * 3; h < t * 3 + 3; h++) {
+              if (nb[h] < 0) continue;
+              const u = (nb[h] / 3) | 0; if (side[u] >= 0) continue;
+              side[u] = T[h] === T[nb[h]] ? 1 - side[t] : side[t]; seen.push(u);
+            }
+          }
+          const lose = area[1] > area[0] ? 0 : 1;
+          for (const t of seen) if (side[t] === lose) turn[t] = 1;
+        }
+        return turn;
+      }
 
-        // 1) Weld coincident vertices (within weldEps) back into shared vertices.
-        const verts = [];
-        const keyOf = p => `${Math.round(p.x/weldEps)}_${Math.round(p.y/weldEps)}_${Math.round(p.z/weldEps)}`;
-        const map = new Map();
-        const triIdx = [];
-        for (let i = 0; i < pos.count; i++) {
-          const p = new THREE.Vector3().fromBufferAttribute(pos, i);
-          const k = keyOf(p);
-          let id = map.get(k);
-          if (id === undefined) {
-            id = verts.length;
-            verts.push({
-              p: p.clone(),
-              n: nrm ? new THREE.Vector3().fromBufferAttribute(nrm, i) : new THREE.Vector3(0,0,1),
-              c: col ? new THREE.Vector3(col.getX(i), col.getY(i), col.getZ(i)) : null
+      function flatPoints(geometry) {
+        const p = geometry.attributes.position, ix = geometry.index, n = ix ? ix.count : p.count - p.count % 3;
+        if (!ix && p.array instanceof Float32Array && !p.isInterleavedBufferAttribute) return p.array.subarray(0, n * 3);
+        const out = new Float32Array(n * 3);
+        for (let i = 0; i < n; i++) { const j = ix ? ix.getX(i) : i; out[i * 3] = p.getX(j); out[i * 3 + 1] = p.getY(j); out[i * 3 + 2] = p.getZ(j); }
+        return out;
+      }
+      function spanOf(P) {
+        const a = [Infinity, Infinity, Infinity], b = [-Infinity, -Infinity, -Infinity];
+        for (let i = 0; i < P.length; i++) { const k = i % 3; if (P[i] < a[k]) a[k] = P[i]; if (P[i] > b[k]) b[k] = P[i]; }
+        const s = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        return { size: Math.hypot(...s) || 1, thin: Math.min(...s) };
+      }
+      // How close two points must be to count as one: first as good as exact, then
+      // with a little slack. Cuts can leave real points a ten-thousandth of a
+      // millimetre apart, and merging those would look like damage.
+      const weldTols = (size) => [Math.max(1e-6, size * 1e-7), Math.max(1e-4, size * 2e-6)];
+
+      // { ok, holes, gaps, turned, inside, extra, lines }. lines holds the edges at
+      // fault, two points each, ready to draw.
+      function checkMesh(geometry) {
+        const good = { ok: true, holes: 0, gaps: 0, turned: 0, inside: 0, extra: 0, open: 0, lines: null };
+        const P = flatPoints(geometry), n = P.length / 9;
+        if (!n) return good;
+        if (n > MESH_CHECK_MAX) return { ...good, skipped: true };
+        const span = spanOf(P);
+        if (!(span.size < Infinity)) return good;
+        if (span.thin < span.size * 1e-5) return { ...good, flat: true };     // a flat picture isn't meant to be a solid
+        let best = null;
+        for (const tol of weldTols(span.size)) {
+          const r = checkPoints(P, tol, good);
+          if (r.ok) return r;
+          if (!best || r.score < best.score) best = r;
+        }
+        return best;
+      }
+      function checkPoints(P, tol, good) {
+        const { ids, V } = weldPoints(P, tol), T = [];
+        for (let i = 0; i < ids.length; i += 3) if (ids[i] !== ids[i + 1] && ids[i + 1] !== ids[i + 2] && ids[i] !== ids[i + 2]) T.push(ids[i], ids[i + 1], ids[i + 2]);
+        if (!T.length) return good;
+
+        const open = [], clash = [], extra = [];                               // from, to, from, to…
+        eachEdge(T, V.length / 3, (o, i, j) => {
+          const a = T[o[i]], b = headOf(T, o[i]);
+          if (j - i === 1) { open.push(a, b); return; }
+          let net = 0; for (let k = i; k < j; k++) net += T[o[k]] === a ? 1 : -1;
+          if (!net) return;
+          (j - i === 2 ? clash : extra).push(a, b);
+        });
+        const r = { ...good, open: open.length / 2, extra: extra.length / 2 };
+
+        // Sort open edges into separate openings: a real hole, or a seam that doesn't quite meet?
+        if (open.length) {
+          const num = new Map(), at = (v) => { let i = num.get(v); if (i === undefined) { i = num.size; num.set(v, i); } return i; };
+          open.forEach(at);
+          const uf = joiner(num.size), rings = new Map();
+          for (let i = 0; i < open.length; i += 2) uf.join(at(open[i]), at(open[i + 1]));
+          for (let i = 0; i < open.length; i += 2) {
+            const k = uf.find(at(open[i])), a = open[i] * 3, b = open[i + 1] * 3;
+            let g = rings.get(k); if (!g) rings.set(k, g = { o: a, x: 0, y: 0, z: 0, len: 0 });
+            const ax = V[a] - V[g.o], ay = V[a + 1] - V[g.o + 1], az = V[a + 2] - V[g.o + 2], bx = V[b] - V[g.o], by = V[b + 1] - V[g.o + 1], bz = V[b + 2] - V[g.o + 2];
+            g.x += ay * bz - az * by; g.y += az * bx - ax * bz; g.z += ax * by - ay * bx; g.len += Math.hypot(ax - bx, ay - by, az - bz);
+          }
+          rings.forEach(g => { if (Math.hypot(g.x, g.y, g.z) / 2 < g.len * g.len * 0.0003) r.gaps++; else r.holes++; });
+        }
+        if (clash.length) facesToTurn(V, T).forEach(t => { r.turned += t; });
+        r.inside = insideOutPieces(V, T, meshPieces(V, T)).length;
+        r.ok = !(r.open || r.extra || clash.length || r.inside);
+        const bad = open.concat(clash, extra).slice(0, 60000);
+        if (bad.length) { r.lines = new Float32Array(bad.length * 3); bad.forEach((v, i) => { for (let k = 0; k < 3; k++) r.lines[i * 3 + k] = V[v * 3 + k]; }); }
+        r.score = r.open + r.extra + clash.length / 2 + r.inside;
+        return r;
+      }
+
+      // Repair: weld, close seams, drop stray and doubled faces, turn faces the
+      // right way, fill holes. Colour and artwork positions are kept.
+      function healMesh(geometry, before) {
+        const P = flatPoints(geometry), ix = geometry.index, col = geometry.attributes.color, uv = geometry.attributes.uv;
+        const span = spanOf(P), [exact, base] = weldTols(span.size);
+        // Welding harder than needed would lose detail, so only step up when it
+        // closes a good share of what is still open.
+        let tol = exact, least = Infinity, kept = 0;
+        for (const t of [exact, base, base * 10, base * 50]) {
+          if (t > Math.min(0.05, span.size / 1000) && t > base) break;
+          const { ids, V } = weldPoints(P, t), T = [];
+          for (let i = 0; i < ids.length; i += 3) if (ids[i] !== ids[i + 1] && ids[i + 1] !== ids[i + 2] && ids[i] !== ids[i + 2]) T.push(ids[i], ids[i + 1], ids[i + 2]);
+          let open = 0; eachEdge(T, V.length / 3, (o, i, j) => { if ((j - i) & 1) open++; });
+          if (t !== exact && T.length < kept * 0.98) break;
+          if (open < least * 0.7) { least = open; tol = t; }
+          if (t === exact) kept = T.length;
+          if (!open) break;
+        }
+        let best = null;
+        for (const t of new Set([tol, base, exact, base * 10])) {
+          const g = healAt(t), after = checkMesh(g);
+          if (!best || after.ok || after.score < best.after.score) { if (best) best.geometry.dispose(); best = { geometry: g, after }; }
+          if (after.ok) break;
+        }
+        // Never hand back something worse than we were given.
+        if (!best.after.ok && before && best.after.score >= before.score) { best.geometry.dispose(); return { geometry, after: before }; }
+        return best;
+
+        function healAt(tol) {
+          const w = weldPoints(P, tol), V = w.V;
+          let T = [], K = [];                    // corner -> point, corner -> colour and artwork source
+          const more = [];                       // sources made here: [a, b, share]
+          for (let i = 0; i < w.ids.length; i += 3) {
+            const a = w.ids[i], b = w.ids[i + 1], c = w.ids[i + 2];
+            if (a !== b && b !== c && a !== c) { T.push(a, b, c); K.push(i, i + 1, i + 2); }
+          }
+          const nv = () => V.length / 3;
+          const keepOnly = (drop) => {
+            const t2 = [], k2 = [];
+            for (let t = 0; t < T.length / 3; t++) if (!drop[t]) for (let h = t * 3; h < t * 3 + 3; h++) { t2.push(T[h]); k2.push(K[h]); }
+            T = t2; K = k2;
+          };
+          const turnFace = (t) => { let x = T[t * 3 + 1]; T[t * 3 + 1] = T[t * 3 + 2]; T[t * 3 + 2] = x; x = K[t * 3 + 1]; K[t * 3 + 1] = K[t * 3 + 2]; K[t * 3 + 2] = x; };
+
+          // Where one long edge faces several short ones, give the long one the same points.
+          const meetSeams = () => {
+            const edges = [];
+            eachEdge(T, nv(), (o, i, j) => { if (j - i === 1) edges.push(o[i]); });
+            if (!edges.length || edges.length > 200000) return;
+            const pts = [...new Set(edges.flatMap(h => [T[h], headOf(T, h)]))];
+            const a = [0, 1, 2].map(k => { let lo = Infinity, hi = -Infinity; for (const v of pts) { const x = V[v * 3 + k]; if (x < lo) lo = x; if (x > hi) hi = x; } return hi - lo; });
+            const ax = a.indexOf(Math.max(...a)); pts.sort((p, q) => V[p * 3 + ax] - V[q * 3 + ax]);
+            const cut = new Map();
+            for (const h of edges) {
+              const u = T[h], v = headOf(T, h), ux = V[u * 3], uy = V[u * 3 + 1], uz = V[u * 3 + 2], ex = V[v * 3] - ux, ey = V[v * 3 + 1] - uy, ez = V[v * 3 + 2] - uz, l2 = ex * ex + ey * ey + ez * ez;
+              const lo = Math.min(V[u * 3 + ax], V[v * 3 + ax]) - tol, hi = Math.max(V[u * 3 + ax], V[v * 3 + ax]) + tol;
+              let i = 0, j = pts.length; while (i < j) { const m = (i + j) >> 1; if (V[pts[m] * 3 + ax] < lo) i = m + 1; else j = m; }
+              const got = [];
+              for (; i < pts.length && V[pts[i] * 3 + ax] <= hi; i++) {
+                const p = pts[i]; if (p === u || p === v) continue;
+                const px = V[p * 3] - ux, py = V[p * 3 + 1] - uy, pz = V[p * 3 + 2] - uz, s = (px * ex + py * ey + pz * ez) / l2;
+                if (s > 1e-7 && s < 1 - 1e-7 && Math.hypot(px - ex * s, py - ey * s, pz - ez * s) <= tol) got.push([s, p]);
+              }
+              if (got.length) cut.set(h, got.sort((p, q) => p[0] - q[0]));
+            }
+            if (!cut.size) return;
+            const drop = new Uint8Array(T.length / 3), nT = [], nK = [];
+            for (const t of new Set([...cut.keys()].map(h => (h / 3) | 0))) {
+              const ring = []; let clear = -1;
+              if (new Set([0, 1, 2].flatMap(e => [T[t * 3 + e], ...(cut.get(t * 3 + e) || []).map(c => c[1])])).size < 3 + [0, 1, 2].reduce((s, e) => s + (cut.get(t * 3 + e) || []).length, 0)) continue;   // a sliver whose sides meet the same point
+              drop[t] = 1;
+              for (let e = 0; e < 3; e++) {
+                const h = t * 3 + e, to = t * 3 + (e + 1) % 3;
+                if (!cut.has(h) && !cut.has(t * 3 + (e + 2) % 3)) clear = ring.length;
+                ring.push([T[h], K[h]]);
+                (cut.get(h) || []).forEach(([s, p]) => { more.push([K[h], K[to], s]); ring.push([p, P.length / 3 + more.length - 1]); });
+              }
+              const tri = (a, b, c) => { nT.push(a[0], b[0], c[0]); nK.push(a[1], b[1], c[1]); };
+              if (clear >= 0) for (let i = 1; i < ring.length - 1; i++) tri(ring[clear], ring[(clear + i) % ring.length], ring[(clear + i + 1) % ring.length]);
+              else {
+                const q = nv(); for (let k = 0; k < 3; k++) V.push((V[T[t * 3] * 3 + k] + V[T[t * 3 + 1] * 3 + k] + V[T[t * 3 + 2] * 3 + k]) / 3);
+                more.push([K[t * 3], K[t * 3 + 1], 0.5]); more.push([P.length / 3 + more.length - 1, K[t * 3 + 2], 1 / 3]);
+                const mid = [q, P.length / 3 + more.length - 1];
+                ring.forEach((r, i) => tri(mid, r, ring[(i + 1) % ring.length]));
+              }
+            }
+            keepOnly(drop); for (let i = 0; i < nT.length; i++) { T.push(nT[i]); K.push(nK[i]); }
+          };
+
+          // The same triangle more than once.
+          const dropDoubles = () => {
+            const n = nv(), uses = new Map(), same = new Map(), drop = new Uint8Array(T.length / 3);
+            eachEdge(T, n, (o, i, j) => { if (j - i > 2) for (let k = i; k < j; k++) uses.set(o[k], j - i); });
+            if (!uses.size) return;
+            for (let t = 0; t < T.length / 3; t++) {
+              if (!uses.has(t * 3) && !uses.has(t * 3 + 1) && !uses.has(t * 3 + 2)) continue;
+              const k = [T[t * 3], T[t * 3 + 1], T[t * 3 + 2]].sort((a, b) => a - b).join();
+              if (same.has(k)) same.get(k).push(t); else same.set(k, [t]);
+            }
+            same.forEach(g => {
+              if (g.length < 2) return;
+              // An inner wall between two solids goes altogether; otherwise one copy stays.
+              const spare = g.length % 2 === 0 && [0, 1, 2].every(e => (uses.get(g[0] * 3 + e) || 0) - g.length >= 2);
+              g.forEach((t, i) => { if (spare || i) drop[t] = 1; });
             });
-            map.set(k, id);
+            keepOnly(drop);
+          };
+
+          // Surfaces that hang off, or divide, the real skin.
+          const dropFlaps = () => {
+            for (let round = 0; round < 12; round++) {
+              const nt = T.length / 3, uf = joiner(nt), odd = [], rim = [];
+              eachEdge(T, nv(), (o, i, j) => {
+                const f = Array.from(o.subarray(i, j), h => (h / 3) | 0);
+                if (f.length === 2) uf.join(f[0], f[1]); else if (f.length === 1) rim.push(f[0]); else if (f.length & 1) odd.push(f);
+              });
+              if (!odd.length) return;
+              const info = new Map(), get = (t) => { const r = uf.find(t); let q = info.get(r); if (!q) info.set(r, q = { r, area: 0, open: 0, odd: [] }); return q; };
+              let all = 0;
+              for (let t = 0; t < nt; t++) { const a = faceArea(V, T[t * 3], T[t * 3 + 1], T[t * 3 + 2]); get(t).area += a; all += a; }
+              rim.forEach(t => { get(t).open++; }); odd.forEach((f, i) => f.forEach(t => get(t).odd.push(i)));
+              const done = new Set(), gone = new Set();
+              [...info.values()].filter(q => q.odd.length && q.area < all / 2).sort((a, b) => (b.open > 0) - (a.open > 0) || a.area - b.area)
+                .forEach(q => { if (q.odd.some(i => done.has(i))) return; q.odd.forEach(i => done.add(i)); gone.add(q.r); });
+              if (!gone.size) return;
+              const drop = new Uint8Array(nt); for (let t = 0; t < nt; t++) if (gone.has(uf.find(t))) drop[t] = 1;
+              keepOnly(drop);
+            }
+          };
+
+          // Loose specks and single stray faces that belong to nothing.
+          const dropCrumbs = () => {
+            const { of, list } = meshPieces(V, T);
+            if (list.length < 2) return;
+            const all = list.reduce((s, q) => s + q.area, 0);
+            const crumbs = list.filter(q => !q.closed && q.area < all * 0.2 && (q.tris.length < 3 || Math.hypot(q.max[0] - q.min[0], q.max[1] - q.min[1], q.max[2] - q.min[2]) < span.size * 0.005 ||
+              Math.min(q.max[0] - q.min[0], q.max[1] - q.min[1], q.max[2] - q.min[2]) <= tol));
+            if (!crumbs.length || crumbs.reduce((s, q) => s + q.area, 0) > all * 0.25) return;
+            const drop = new Uint8Array(T.length / 3); crumbs.forEach(q => q.tris.forEach(t => { drop[t] = 1; }));
+            keepOnly(drop);
+          };
+
+          const settleFacing = () => { const turn = facesToTurn(V, T); if (turn) turn.forEach((x, t) => { if (x) turnFace(t); }); };
+
+          const fillHoles = () => {
+            const next = new Map(); let any = false;
+            eachEdge(T, nv(), (o, i, j) => {
+              const a = T[o[i]], b = headOf(T, o[i]); let net = 0;
+              for (let k = i; k < j; k++) net += T[o[k]] === a ? 1 : -1;
+              const from = net > 0 ? b : a, to = net > 0 ? a : b;              // the missing face runs the other way
+              for (let k = Math.abs(net); k > 0; k--) { any = true; if (next.has(from)) next.get(from).push(to); else next.set(from, [to]); }
+            });
+            if (!any) return false;
+            // Follow the rim. Coming back to a point already passed closes a loop there,
+            // so openings that touch at a corner are filled one by one.
+            const loops = [];
+            for (const start of [...next.keys()]) while (next.get(start).length) {
+              const path = [start], where = new Map([[start, 0]]);
+              for (let v = start; ;) {
+                const out = next.get(v); if (!out || !out.length) break;
+                v = out.pop();
+                if (where.has(v)) { const loop = path.splice(where.get(v)); loop.forEach(q => where.delete(q)); if (loop.length > 2) loops.push(loop); if (!path.length && !(next.get(v) || []).length) break; }
+                where.set(v, path.length); path.push(v);
+              }
+            }
+            const source = new Map(); for (let h = 0; h < T.length; h++) source.set(T[h], K[h]);
+            const add = (a, b, c) => { if (a === b || b === c || a === c) return; T.push(a, b, c); K.push(source.get(a), source.get(b), source.get(c)); };
+            const at = (v) => new THREE.Vector3(V[v * 3], V[v * 3 + 1], V[v * 3 + 2]);
+            const rims = loops.map(ids => {
+              const p = ids.map(at), n = new THREE.Vector3(), t1 = new THREE.Vector3(), t2 = new THREE.Vector3();
+              for (let i = 1; i < p.length - 1; i++) n.add(t1.subVectors(p[i], p[0]).cross(t2.subVectors(p[i + 1], p[0])));
+              const area = n.length() / 2, mid = p.reduce((s, q) => s.add(q), new THREE.Vector3()).divideScalar(p.length);
+              n.normalize();
+              return { ids, p, n, area, mid, off: Math.max(...p.map(q => Math.abs(t1.subVectors(q, mid).dot(n)))), inner: [], used: false };
+            }).sort((a, b) => b.area - a.area);
+            const axes = (n) => { const u = new THREE.Vector3(Math.abs(n.x) > 0.9 ? 0 : 1, Math.abs(n.x) > 0.9 ? 1 : 0, 0); u.addScaledVector(n, -u.dot(n)).normalize(); return [u, new THREE.Vector3().crossVectors(n, u)]; };
+            const flat = (r, o, ax) => r.p.map(q => { const d = q.clone().sub(o); return new THREE.Vector2(d.dot(ax[0]), d.dot(ax[1])); });
+            const inside = (q, ring) => { let c = false; for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) if ((ring[i].y > q.y) !== (ring[j].y > q.y) && q.x < (ring[j].x - ring[i].x) * (q.y - ring[i].y) / (ring[j].y - ring[i].y) + ring[i].x) c = !c; return c; };
+            const level = (r) => r.ids.length > 3 ? r.off <= Math.max(tol * 2, Math.sqrt(r.area) * 0.002) : r.area > tol * tol;
+            // An opening with another inside it, like the end of a tube, is filled as a ring.
+            if (rims.length < 400) rims.forEach((r, i) => {
+              if (r.used || !level(r)) return;
+              const ax = axes(r.n), out = flat(r, r.mid, ax);
+              rims.slice(i + 1).forEach(q => {
+                if (q.used || !level(q) || q.n.dot(r.n) > -0.999 || Math.abs(q.mid.clone().sub(r.mid).dot(r.n)) > Math.max(tol * 2, Math.sqrt(r.area) * 0.002)) return;
+                if (flat(q, r.mid, ax).every(x => inside(x, out))) { r.inner.push(q); q.used = true; }
+              });
+            });
+            // Cover a flat outline. False when the outline crosses itself.
+            const cover = (r) => {
+              const ax = axes(r.n), out = flat(r, r.mid, ax), inner = r.inner.map(q => flat(q, r.mid, ax));
+              const pts = [out, ...inner].flat(), ids = [r, ...r.inner].flatMap(q => q.ids);
+              const want = r.area - r.inner.reduce((s, q) => s + q.area, 0);
+              let f; try { f = THREE.ShapeUtils.triangulateShape(out, inner); } catch (e) { return false; }
+              const size = f.map(([a, b, c]) => (pts[b].x - pts[a].x) * (pts[c].y - pts[a].y) - (pts[b].y - pts[a].y) * (pts[c].x - pts[a].x));
+              const net = size.reduce((s, x) => s + x, 0) / 2, gross = size.reduce((s, x) => s + Math.abs(x), 0) / 2;
+              if (Math.abs(Math.abs(net) - want) > want * 0.002 + 1e-9 || gross > want * 1.002 + 1e-9) return false;
+              f.forEach(([a, b, c]) => net > 0 ? add(ids[a], ids[b], ids[c]) : add(ids[a], ids[c], ids[b]));
+              return true;
+            };
+            // Curved rims: the covering with the least area.
+            const stretch = (r) => {
+              const n = r.ids.length, cost = new Float64Array(n * n), via = new Int32Array(n * n), id = r.ids;
+              for (let g = 2; g < n; g++) for (let i = 0; i + g < n; i++) {
+                let low = Infinity, m = i + 1;
+                for (let k = i + 1; k < i + g; k++) { const c = cost[i * n + k] + cost[k * n + i + g] + faceArea(V, id[i], id[k], id[i + g]); if (c < low) { low = c; m = k; } }
+                cost[i * n + i + g] = low; via[i * n + i + g] = m;
+              }
+              const todo = [[0, n - 1]];
+              while (todo.length) { const [i, j] = todo.pop(); if (j - i < 2) continue; const m = via[i * n + j]; add(id[i], id[m], id[j]); todo.push([i, m], [m, j]); }
+            };
+            const spokes = (r) => {
+              const q = nv(); V.push(r.mid.x, r.mid.y, r.mid.z); source.set(q, source.get(r.ids[0]));
+              r.ids.forEach((v, i) => add(q, v, r.ids[(i + 1) % r.ids.length]));
+            };
+            const plain = (r) => { if (r.ids.length === 3) add(...r.ids); else if (level(r) && cover(r)) return; else if (r.ids.length <= 120) stretch(r); else if (!cover(r)) spokes(r); };
+            rims.forEach(r => {
+              if (r.used) return;
+              if (r.inner.length) { if (cover(r)) return; r.inner.forEach(q => { q.inner = []; plain(q); }); r.inner = []; }
+              plain(r);
+            });
+            return true;
+          };
+
+          dropDoubles(); meetSeams(); dropFlaps(); dropCrumbs(); settleFacing();
+          for (let i = 0; i < 3 && fillHoles(); i++) meetSeams();
+          insideOutPieces(V, T, meshPieces(V, T)).forEach(q => q.tris.forEach(turnFace));
+
+          // Parts painted with several materials keep them.
+          const groups = [];
+          if (geometry.groups.length > 1) {
+            const origin = (c) => { while (c >= P.length / 3) c = more[c - P.length / 3][0]; return c; };
+            const mat = (t) => { const c = origin(K[t * 3]), g = geometry.groups.find(q => c >= q.start && c < q.start + q.count); return g ? g.materialIndex : 0; };
+            const order = Array.from({ length: T.length / 3 }, (_, t) => [mat(t), t]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+            const t2 = [], k2 = [];
+            order.forEach(([m, t]) => {
+              const last = groups[groups.length - 1];
+              if (last && last.materialIndex === m) last.count += 3; else groups.push({ start: t2.length, count: 3, materialIndex: m });
+              for (let h = t * 3; h < t * 3 + 3; h++) { t2.push(T[h]); k2.push(K[h]); }
+            });
+            T = t2; K = k2;
           }
-          triIdx.push(id);
+          const n = T.length, pos = new Float32Array(n * 3), out = new THREE.BufferGeometry();
+          for (let h = 0; h < n; h++) for (let k = 0; k < 3; k++) pos[h * 3 + k] = V[T[h] * 3 + k];
+          out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+          const carry = (attr, size) => {
+            const made = [], read = (c, k) => c < P.length / 3 ? attr.array[(ix ? ix.getX(c) : c) * attr.itemSize + k] : made[(c - P.length / 3) * size + k];
+            more.forEach(([a, b, s]) => { for (let k = 0; k < size; k++) { const x = read(a, k); made.push(x + (read(b, k) - x) * s); } });
+            const a = new attr.array.constructor(n * size);
+            for (let h = 0; h < n; h++) for (let k = 0; k < size; k++) a[h * size + k] = read(K[h], k);
+            return new THREE.BufferAttribute(a, size, attr.normalized);
+          };
+          if (col) out.setAttribute('color', carry(col, col.itemSize));
+          if (uv) out.setAttribute('uv', carry(uv, uv.itemSize));
+          for (let i = 0; i < groups.length; i++) out.addGroup(groups[i].start, groups[i].count, groups[i].materialIndex);
+          out.computeVertexNormals();
+          return out;
         }
-
-        // 2) Drop degenerate (near-zero-area) triangles that welding exposes.
-        const tris = [];
-        for (let i = 0; i < triIdx.length; i += 3) {
-          const a = triIdx[i], b = triIdx[i+1], c = triIdx[i+2];
-          if (a===b || b===c || a===c) continue;
-          const area = verts[b].p.clone().sub(verts[a].p).cross(verts[c].p.clone().sub(verts[a].p)).length();
-          if (area < 1e-9) continue;
-          tris.push([a,b,c]);
-        }
-
-        // 3) Find boundary (open) directed edges — an edge a→b with no
-        //    matching reverse b→a anywhere else in the mesh.
-        const edgeCount = new Map();
-        const noteEdge = (a,b) => { const k=a+'_'+b; edgeCount.set(k,(edgeCount.get(k)||0)+1); };
-        tris.forEach(([a,b,c]) => { noteEdge(a,b); noteEdge(b,c); noteEdge(c,a); });
-        const hasReverse = (a,b) => edgeCount.has(b+'_'+a);
-        const boundaryNext = new Map();
-        let openEdgeCount = 0;
-        tris.forEach(([a,b,c]) => {
-          [[a,b],[b,c],[c,a]].forEach(([u,v]) => {
-            if (!hasReverse(u,v)) { boundaryNext.set(u, v); openEdgeCount++; }
-          });
-        });
-
-        // 4) Walk each boundary loop and ear-clip small, clean ones closed.
-        const visited = new Set();
-        const patchTris = [];
-        for (const start of boundaryNext.keys()) {
-          if (visited.has(start)) continue;
-          const loop = [start]; visited.add(start);
-          let cur = boundaryNext.get(start), guard = 0;
-          while (cur !== undefined && cur !== start && guard++ < 2000) { loop.push(cur); visited.add(cur); cur = boundaryNext.get(cur); }
-          if (cur !== start || loop.length < 3 || loop.length > 200) continue; // not a clean small loop — leave it
-          patchTris.push(...earClipLoop(loop, verts));
-        }
-
-        // 5) Rebuild the geometry from original + patch triangles.
-        const allTris = tris.concat(patchTris);
-        const outPos = [], outNrm = [], outCol = [];
-        allTris.forEach(([a,b,c]) => {
-          [a,b,c].forEach(idx => {
-            const vv = verts[idx];
-            outPos.push(vv.p.x, vv.p.y, vv.p.z);
-            outNrm.push(vv.n.x, vv.n.y, vv.n.z);
-            outCol.push(vv.c ? vv.c.x : 1, vv.c ? vv.c.y : 1, vv.c ? vv.c.z : 1);
-          });
-        });
-
-        const out = new THREE.BufferGeometry();
-        out.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
-        if (col) out.setAttribute('color', new THREE.Float32BufferAttribute(outCol, 3));
-        out.computeVertexNormals();
-
-        return { geometry: out, before: openEdgeCount, after: countOpenEdges(out), patched: patchTris.length > 0 };
-      }
-
-      function repairModelMeshes() {
-        const meshes = gatherExportMeshes();
-        if (!meshes.length) return banner("⚠️ Nothing to repair.");
-        let totalBefore = 0, totalAfter = 0, touched = 0;
-        meshes.forEach(mesh => {
-          const before = countOpenEdges(mesh.geometry);
-          if (before === 0) return;
-          const { geometry, after } = repairMeshGeometry(mesh.geometry);
-          mesh.geometry.dispose();
-          mesh.geometry = geometry;
-          totalBefore += before; totalAfter += after; touched++;
-        });
-        if (!touched) { banner("✓ No open edges found — already watertight."); return; }
-        saveHistory(); updateStatus();
-        if (totalAfter === 0) banner(`✓ Repaired ${touched} object${touched>1?'s':''} — ${totalBefore} open edges closed.`);
-        else banner(`Repaired ${touched} object${touched>1?'s':''} — ${totalBefore-totalAfter} of ${totalBefore} open edges closed, ${totalAfter} remain (likely a self-intersecting area — try nudging the source solids so they overlap more before cutting).`);
       }
 
       // Push a quad (p0,p1,p2,p3 in order around the perimeter) as two triangles,
@@ -1619,7 +2017,7 @@
       // Extruded profiles come out with a few huge flat triangles; the sculpt brush
       // moves vertices, so without this it has nothing to grab on flat faces.
       function tessellateGeometry(geometry, maxEdge = 4, maxPasses = 6) {
-        let pos = geometry.toNonIndexed().attributes.position;
+        let pos = (geometry.index ? geometry.toNonIndexed() : geometry).attributes.position;
         let verts = [];
         for (let i = 0; i < pos.count; i++) verts.push(new THREE.Vector3().fromBufferAttribute(pos, i));
 
@@ -1656,52 +2054,196 @@
         return g;
       }
 
-      // ── Fillet / edge rounding ──────────────────────────────────────────
-      // Welds a soup into unique vertices + triangle indices so we can reason
-      // about which vertices share an edge/corner.
-      function weldGeometry(geometry, precision = 4) {
-        const pos = geometry.toNonIndexed().attributes.position;
-        const map = new Map(); const unique = []; const indices = [];
-        const key = (x,y,z)=>`${x.toFixed(precision)}_${y.toFixed(precision)}_${z.toFixed(precision)}`;
-        for (let i = 0; i < pos.count; i++) {
-          const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-          const k = key(x,y,z);
-          let id = map.get(k);
-          if (id === undefined) { id = unique.length; unique.push(new THREE.Vector3(x,y,z)); map.set(k, id); }
-          indices.push(id);
+      // ── Fault markings and "Fix model" ──────────────────────────────────────
+      // Every part is checked shortly after it changes. A part with a fault gets
+      // its bad edges drawn in red, a label with a Fix model button in the view,
+      // and a mark in the object list. The checking itself is in 06-mesh-repair.js.
+      const _checks = new WeakMap();             // geometry -> { stamp, result }
+      const _faults = { list: [], layer: null, timer: 0, run: 0 };
+      const FAULT_RED = 0xff5a4a;
+
+      const checkStamp = (g) => { const p = g.attributes.position; return p.count + '|' + (p.version || 0) + '|' + (g.index ? g.index.count : 0); };
+      function checkedBefore(g) { const c = _checks.get(g); return c && c.stamp === checkStamp(g) ? c.result : null; }
+      function checkNow(g) {
+        let r = checkedBefore(g);
+        if (!r) {
+          try { r = checkMesh(g); } catch (e) { console.warn('Mesh check skipped:', e); r = { ok: true, skipped: true }; }
+          _checks.set(g, { stamp: checkStamp(g), result: r });
         }
-        return { verts: unique, indices };
+        return r;
+      }
+      // The solid meshes that make up one object.
+      function partMeshes(o) {
+        const out = [];
+        const visit = (x) => {
+          if (!x.visible || x.userData.isSketch || x.userData.isImagePlane || x.userData.isHelper) return;
+          if (x.isMesh && x.geometry && x.geometry.attributes.position) out.push(x);
+          x.children.forEach(visit);
+        };
+        visit(o); return out;
+      }
+      function faultWords(results) {
+        const n = (k) => results.reduce((s, r) => s + (r[k] || 0), 0), some = (c, one, many) => c ? [c === 1 ? one : c.toLocaleString() + ' ' + many] : [];
+        return [
+          ...some(n('holes'), '1 hole', 'holes'),
+          ...some(n('gaps'), '1 open seam', 'open seams'),
+          ...some(n('turned'), '1 face the wrong way round', 'faces the wrong way round'),
+          ...(n('inside') ? ['inside out'] : []),
+          ...(n('extra') ? ['faces that overlap'] : [])
+        ].join(', ') || 'a damaged surface';
       }
 
-      // Rounds sharp edges of the selected solid by subdividing then running a few
-      // constrained smoothing passes weighted toward high-curvature (edge/corner)
-      // vertices, so flat faces stay flat and only the sharp transitions soften.
-      // ═══════════════════════════════════════════════════════════════════════
-      //   SELECTIVE EDGE FILLET (box / extrusion solids)
-      //   Detect feature edges → let the user pick some → replace each picked edge
-      //   with a real tangent arc of the chosen radius (not a global smooth).
-      // ═══════════════════════════════════════════════════════════════════════
+      // Check whatever hasn't been checked yet, one mesh at a time so the app
+      // stays responsive, then update the markings.
+      function checkPartsSoon() {
+        clearTimeout(_faults.timer);
+        const run = ++_faults.run;
+        const step = () => {
+          if (run !== _faults.run) return;
+          const next = objects.flatMap(partMeshes).find(m => !checkedBefore(m.geometry));
+          if (next && !transformControl.dragging) checkNow(next.geometry);
+          if (next) _faults.timer = setTimeout(step, 10); else showFaults();
+        };
+        // A very dense part takes a moment to check, so wait for a proper pause in the work.
+        const dense = objects.some(o => partMeshes(o).some(m => m.geometry.attributes.position.count > 600000 && !checkedBefore(m.geometry)));
+        _faults.timer = setTimeout(step, dense ? 1200 : 150);
+      }
 
+      function faultyParts() {
+        return objects.map(o => {
+          const meshes = partMeshes(o).filter(m => { const r = checkedBefore(m.geometry); return r && !r.ok; });
+          const shapes = meshes.map(m => checkedBefore(m.geometry));
+          return meshes.length ? { o, meshes, shapes, text: faultWords(shapes) } : null;
+        }).filter(Boolean);
+      }
+
+      function showFaults() {
+        const list = faultyParts(), old = _faults.list;
+        const same = list.length === old.length && list.every((f, i) => f.o === old[i].o && f.text === old[i].text && f.shapes.length === old[i].shapes.length &&
+          f.shapes.every((r, k) => r === old[i].shapes[k] && f.meshes[k] === old[i].meshes[k]));
+        if (same && _faults.layer) { tellFaults(); return; }
+        if (!_faults.layer) {
+          _faults.layer = document.createElement('div'); _faults.layer.className = 'fault-layer';
+          document.getElementById('bld-viewport').appendChild(_faults.layer);
+        }
+        clearFaultMarks();
+        _faults.list = list;
+        list.forEach(f => {
+          f.marks = f.meshes.flatMap(m => {
+            const r = checkedBefore(m.geometry), out = [];
+            if (r.lines) out.push(fatLines(r.lines, { color: FAULT_RED, width: 2.5, opacity: 0.95, onTop: true, order: 994 }));
+            if (r.inside) {                      // nothing to outline, so tint the whole part
+              const tint = new THREE.Mesh(m.geometry, new THREE.MeshBasicMaterial({ color: FAULT_RED, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
+              tint.raycast = () => {}; tint.userData.borrowed = true; out.push(tint);
+            }
+            out.forEach(x => { x.matrixAutoUpdate = false; x.userData.isHelper = true; x.userData.follows = m; scene.add(x); });
+            return out;
+          });
+          const tag = f.tag = document.createElement('div'); tag.className = 'fault-tag';
+          const mark = document.createElement('button'); mark.className = 'fault-mark'; mark.textContent = '!';
+          mark.title = 'This part has a fault: ' + f.text; mark.setAttribute('aria-label', mark.title);
+          mark.onclick = () => { selectOnly(f.o); updateStatus(); updateFloatingHUD(); };
+          const what = document.createElement('span'); what.textContent = f.text.charAt(0).toUpperCase() + f.text.slice(1);
+          const fix = document.createElement('button'); fix.className = 'fault-fix'; fix.textContent = 'Fix model';
+          fix.onclick = () => fixModel([f.o]);
+          tag.append(mark, what, fix);
+          _faults.layer.appendChild(tag);
+        });
+        tellFaults(); renderObjectBrowser();
+        if (window.invalidate3D) invalidate3D();
+      }
+      function clearFaultMarks() {
+        _faults.list.forEach(f => {
+          (f.marks || []).forEach(x => { scene.remove(x); if (!x.userData.borrowed) x.geometry.dispose(); x.material.dispose(); });
+          if (f.tag) f.tag.remove();
+        });
+      }
+      // The line above the object list, and the button in the bottom bar.
+      function tellFaults() {
+        const n = _faults.list.length, box = document.getElementById('ob-faults'), btn = document.getElementById('bld-fix');
+        if (box) { box.hidden = !n; box.querySelector('span').textContent = n === 1 ? '1 part has a fault' : n + ' parts have faults'; }
+        if (btn) btn.classList.toggle('has-fault', !!n);
+      }
+      const faultOf = (o) => _faults.list.find(f => f.o === o);
+
+      // Called every frame: keep the red edges and labels on their parts.
+      const _fb = new THREE.Box3(), _fb1 = new THREE.Box3(), _ft = new THREE.Vector3();
+      function syncFaults() {
+        const list = _faults.list; if (!list.length) return;
+        const on = display.faults && activeTool === 'select' && currentMode === 'select';
+        _faults.layer.style.display = on ? '' : 'none';
+        const w = renderer.domElement.clientWidth, h = renderer.domElement.clientHeight;
+        list.forEach(f => {
+          const live = on && f.o.visible && objects.includes(f.o);
+          f.marks.forEach(x => { x.visible = live; if (live) { x.matrix.copy(x.userData.follows.matrixWorld); x.matrixWorld.copy(x.matrix); } });
+          if (!live) { f.tag.style.display = 'none'; return; }
+          _fb.makeEmpty();
+          f.meshes.forEach(m => { if (!m.geometry.boundingBox) m.geometry.computeBoundingBox(); _fb.union(_fb1.copy(m.geometry.boundingBox).applyMatrix4(m.matrixWorld)); });
+          _ft.set((_fb.min.x + _fb.max.x) / 2, (_fb.min.y + _fb.max.y) / 2, _fb.max.z).project(camera);
+          const off = _ft.z > 1 || Math.abs(_ft.x) > 1.1 || Math.abs(_ft.y) > 1.1, sel = selected.includes(f.o);
+          f.tag.style.display = off ? 'none' : '';
+          if (off) return;
+          f.tag.classList.toggle('open', sel || list.length === 1);
+          // stay clear of the size label, and inside the view
+          const tw = f.tag.offsetWidth / 2 + 8, th = f.tag.offsetHeight, lift = sel && display.sizebox ? 44 : 12;
+          const x = Math.max(tw, Math.min(w - tw, (_ft.x + 1) / 2 * w)), y = Math.max(th + 60, Math.min(h - 70, (1 - _ft.y) / 2 * h - lift));
+          f.tag.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px) translate(-50%,-100%)`;
+        });
+      }
+
+      // Fix the parts given; otherwise the selected ones with a fault; otherwise
+      // every part with a fault.
+      function fixModel(only) {
+        const parts = (only || objects).filter(o => objects.includes(o) && partMeshes(o).length);
+        if (!parts.length) return banner('There\'s nothing on the plate to fix.');
+        banner('Checking the model…');
+        setTimeout(() => {
+          const bad = (o) => partMeshes(o).filter(m => !checkNow(m.geometry).ok);
+          let todo = parts.filter(o => bad(o).length);
+          if (!only && todo.some(o => selected.includes(o))) todo = todo.filter(o => selected.includes(o));
+          if (!todo.length) {
+            showFaults();
+            const big = parts.some(o => partMeshes(o).some(m => checkNow(m.geometry).skipped));
+            return banner(big ? 'No faults found, but one part is too detailed to check.' : '✓ No faults found. Nothing to fix.');
+          }
+          const was = [], left = []; let changed = false;
+          todo.forEach(o => bad(o).forEach(m => {
+            const before = checkNow(m.geometry); let res;
+            try { res = healMesh(m.geometry, before); } catch (e) { console.warn('Fix model:', e); res = { geometry: m.geometry, after: before }; }
+            was.push(before); if (!res.after.ok) left.push(res.after);
+            if (res.geometry === m.geometry) return;
+            m.geometry = res.geometry; changed = true;
+            m.geometry.computeBoundingBox(); m.geometry.computeBoundingSphere();
+            _checks.set(m.geometry, { stamp: checkStamp(m.geometry), result: res.after });
+          }));
+          if (changed) {
+            saveHistory('Fixed model'); updateStatus(); updateFloatingHUD();
+            if (activeTool === 'fillet') beginFilletEdgePicking();
+          }
+          showFaults();
+          const n = todo.length, who = n === 1 ? 'the model' : n + ' parts';
+          if (!left.length) banner(`✓ Fixed ${who}: ${faultWords(was)}.`);
+          else if (changed) banner(`Fixed some of it. Still wrong: ${faultWords(left)}, shown in red.`);
+          else banner(`⚠️ Couldn't fix this one automatically: ${faultWords(left)}. Nothing was changed.`);
+        }, 30);
+      }
+      // ── Edge rounding, part 1: finding edges and building the shapes ────────
+      // How it works: every picked edge becomes a thin solid — the sliver between
+      // the sharp edge and the round that will replace it. The slivers are cut
+      // from the part (outside corners) or added to it (inside corners) by the
+      // boolean engine, so the result is always a properly closed solid.
       const V3 = () => new THREE.Vector3();
       function keyOfPoint(p, prec = 3) {
         return `${p.x.toFixed(prec)}_${p.y.toFixed(prec)}_${p.z.toFixed(prec)}`;
       }
 
-      // Weld near-identical points to a single representative.
-      //
-      // Slicing and booleans compute the same physical corner via two different
-      // interpolations, so the results can differ by a few nanometres. Plain
-      // rounding (keyOfPoint) then puts them in different buckets whenever they
-      // straddle a rounding boundary — 4.999501 and 4.999499 are 2e-6 apart but
-      // round to "5.000" and "4.999". Edge matching would then see one face per
-      // edge instead of two and silently drop it, which is why "slice then fillet"
-      // lost edges and cut faces developed gaps.
-      //
-      // This checks the 27 neighbouring cells around a point, so a match is found
-      // regardless of which side of a boundary each copy landed on.
+      // Weld near-identical points to a single representative. Slicing and
+      // booleans can compute one corner twice with a few nanometres' difference;
+      // plain rounding splits those whenever they straddle a rounding boundary, so
+      // this checks the 27 cells around each point instead.
       function makeWelder(tol = 1e-3) {
         const cells = new Map();
-        const cs = tol * 2;                       // cell size
+        const cs = tol * 2;
         const ci = (v) => Math.floor(v / cs);
         return function weld(p) {
           const x = ci(p.x), y = ci(p.y), z = ci(p.z);
@@ -1718,182 +2260,718 @@
           if (!cells.has(k)) cells.set(k, []);
           const rep = p.clone();
           cells.get(k).push(rep);
-          return rep;                             // first occurrence becomes the representative
+          return rep;
         };
       }
 
-      // Build the list of feature edges of a mesh: edges shared by exactly two
-      // triangles whose face normals differ by more than ~20° (a real model edge,
-      // not a seam inside a flat face). Coplanar neighbours are ignored.
-      function detectFeatureEdges(mesh) {
-        mesh.updateMatrixWorld(true);
-        const g = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry;
-        const pos = g.attributes.position;
-        const m = mesh.matrixWorld;
+      const CREASE_DEG = 20;        // sharper than this counts as an edge: drawn, shaded and roundable alike
 
-        // Map each undirected edge → list of {faceNormal, triIndex}
-        // Points are welded first so that vertices which should be identical but
-        // differ by a hair (slice/boolean output) still land on the same edge key.
-        const weld = makeWelder(1e-3);
-        const edgeMap = new Map();
-        const addEdge = (pa, pb, n, tri, pc) => {
-          const wa = weld(pa), wb = weld(pb);
-          const ka = keyOfPoint(wa), kb = keyOfPoint(wb);
-          if (ka === kb) return;                 // degenerate (zero-length) edge
-          const key = ka < kb ? ka + '|' + kb : kb + '|' + ka;
-          if (!edgeMap.has(key)) edgeMap.set(key, { a: wa.clone(), b: wb.clone(), faces: [] });
-          edgeMap.get(key).faces.push({ n: n.clone(), tri, c: pc });
+      // Work out the edges, corners and faces of a solid, in world space:
+      //   edges[]  { ia, ib, a, b, n1, n2, d1, d2, w1, w2, ang, convex, regions }
+      //   verts[]  { p, edges:[index], planes:[normal] }
+      // d1/d2 point from the edge into its two faces; w1/w2 are how far those flat
+      // faces reach, which limits the radius.
+      function analyseEdges(mesh) {
+        let soup = window.CSGEngine.fromMesh(mesh).soup(), P = soup.P;
+        let topo = buildTopology(P);
+        if (topo.unpaired) {            // hairline seams: stitch them, then look again
+          let C = soup.C, U = soup.U;
+          for (let pass = 0; pass < 3; pass++) {
+            const r = window.CSGEngine._fixTJunctions(P, C, U);
+            P = r.P; C = r.C; U = r.U;
+            if (!r.fixed) break;
+          }
+          topo = buildTopology(P);
+        }
+        return topo;
+      }
+
+      // Cutting a solid leaves needle triangles along the cut, too thin for their own
+      // direction to mean anything. Each one is treated as part of a neighbouring face,
+      // so the real edge beside it is still found, once and in full.
+      function isNeedle(area2, long2) { const long = Math.sqrt(long2); return !(area2 > Math.min(0.005, long * 2e-3) * long); }
+      // thin: triangle numbers. around(t): [[neighbour, shared length]]. take(t, from)
+      // copies the direction; like(t, from) says how well the two agree (-1 to 1).
+      function settleNeedles(thin, around, like, take) {
+        let todo = new Set(thin);
+        while (todo.size) {
+          const done = [];
+          todo.forEach(t => {
+            let best = -1, score = -Infinity;
+            around(t).forEach(([o, len]) => { if (todo.has(o)) return; const s = Math.round(like(t, o) * 10) + len * 1e-3; if (s > score) { score = s; best = o; } });
+            if (best >= 0) done.push([t, best]);
+          });
+          if (!done.length) break;
+          done.forEach(([t, o]) => { take(t, o); todo.delete(t); });
+        }
+        return todo;                                // any that touch nothing usable
+      }
+
+      function buildTopology(P) {
+        const weld = makeWelder(1e-3), ids = new Map(), pts = [];
+        const idOf = (o) => {
+          const rep = weld(new THREE.Vector3(P[o], P[o + 1], P[o + 2]));
+          let id = ids.get(rep);
+          if (id === undefined) { id = pts.length; ids.set(rep, id); pts.push(rep); }
+          return id;
         };
-
-        for (let i = 0; i < pos.count; i += 3) {
-          const p0 = V3().fromBufferAttribute(pos, i).applyMatrix4(m);
-          const p1 = V3().fromBufferAttribute(pos, i+1).applyMatrix4(m);
-          const p2 = V3().fromBufferAttribute(pos, i+2).applyMatrix4(m);
-          const n = V3().crossVectors(p1.clone().sub(p0), p2.clone().sub(p0)).normalize();
-          addEdge(p0, p1, n, i/3, p2); addEdge(p1, p2, n, i/3, p0); addEdge(p2, p0, n, i/3, p1);
+        const tv = [], tn = [], e1 = V3(), e2 = V3(), e3 = V3();
+        for (let i = 0; i + 8 < P.length; i += 9) {
+          const v = [idOf(i), idOf(i + 3), idOf(i + 6)];
+          if (v[0] === v[1] || v[1] === v[2] || v[0] === v[2]) continue;
+          e1.subVectors(pts[v[1]], pts[v[0]]); e2.subVectors(pts[v[2]], pts[v[0]]); e3.subVectors(pts[v[2]], pts[v[1]]);
+          const long2 = Math.max(e1.lengthSq(), e2.lengthSq(), e3.lengthSq());
+          const n = V3().crossVectors(e1, e2), L = n.length();
+          n.multiplyScalar(1 / (L || 1));
+          n.thin = isNeedle(L, long2);
+          tv.push(v); tn.push(n);
         }
-
-        // Keep edges with a sharp dihedral angle between adjacent faces. We accept
-        // edges shared by 2 OR MORE faces: slicing and booleans produce T-junctions
-        // where a cut edge is touched by extra triangles, so requiring exactly 2
-        // faces (as before) silently dropped those edges and made "slice then fillet"
-        // fail. Taking the sharpest face pair at each edge recovers them.
-        const raw = [];
-        edgeMap.forEach(e => {
-          if (e.faces.length < 2) return;
-          // find the pair of faces with the largest dihedral angle
-          let bestAngle = 0, bn1 = null, bn2 = null, bc1 = null, bc2 = null;
-          for (let i = 0; i < e.faces.length; i++) {
-            for (let j = i + 1; j < e.faces.length; j++) {
-              const dot = Math.max(-1, Math.min(1, e.faces[i].n.dot(e.faces[j].n)));
-              const ang = Math.acos(dot) * 180 / Math.PI;
-              if (ang > bestAngle) { bestAngle = ang; bn1 = e.faces[i].n; bn2 = e.faces[j].n; bc1 = e.faces[i].c; bc2 = e.faces[j].c; }
-            }
-          }
-          if (bestAngle > 20) raw.push({ a: e.a, b: e.b, n1: bn1, n2: bn2, c1: bc1, c2: bc2, ang: bestAngle });
-        });
-
-        return mergeCollinearEdges(raw);
-      }
-
-      // Chain raw edge fragments that are collinear and connected into single edges,
-      // so clicking selects a whole box edge rather than one tessellated slice of it.
-      function mergeCollinearEdges(raw) {
-        const used = new Array(raw.length).fill(false);
-        const merged = [];
-        const dirOf = (e) => e.b.clone().sub(e.a).normalize();
-
-        for (let i = 0; i < raw.length; i++) {
-          if (used[i]) continue;
-          used[i] = true;
-          let chain = { a: raw[i].a.clone(), b: raw[i].b.clone(), n1: raw[i].n1, n2: raw[i].n2, c1: raw[i].c1, c2: raw[i].c2, ang: raw[i].ang };
-          let d = dirOf(raw[i]);
-          let extended = true;
-          while (extended) {
-            extended = false;
-            for (let j = 0; j < raw.length; j++) {
-              if (used[j]) continue;
-              const dj = dirOf(raw[j]);
-              if (Math.abs(Math.abs(d.dot(dj)) - 1) > 1e-3) continue; // not parallel
-              // connects to either end, collinearly?
-              const eps = 1e-3;
-              if (raw[j].a.distanceTo(chain.b) < eps) { chain.b = raw[j].b.clone(); used[j]=true; extended=true; }
-              else if (raw[j].b.distanceTo(chain.b) < eps) { chain.b = raw[j].a.clone(); used[j]=true; extended=true; }
-              else if (raw[j].b.distanceTo(chain.a) < eps) { chain.a = raw[j].a.clone(); used[j]=true; extended=true; }
-              else if (raw[j].a.distanceTo(chain.a) < eps) { chain.a = raw[j].b.clone(); used[j]=true; extended=true; }
-            }
-          }
-          chain.mid = chain.a.clone().add(chain.b).multiplyScalar(0.5);
-          chain.len = chain.a.distanceTo(chain.b);
-          merged.push(chain);
-        }
-        return merged;
-      }
-
-      // Enter edge-pick mode for the selected solid: detect edges and draw them faint.
-      function beginFilletEdgePicking() {
-        clearFilletHighlights();
-        if (selected.length === 0 || selected[0].userData.isSketch || !selected[0].geometry) {
-          document.getElementById('fillet-hint').textContent = 'Select a solid first, then click its edges.';
-          return;
-        }
-        const mesh = selected[0];
-        filletState.mesh = mesh;
-        filletState.edges = detectFeatureEdges(mesh);
-        filletState.picked = new Set();
-        filletState.hovered = -1; filletState.hoverSet = null; filletState._adj = null;
-
-        if (!filletState.lineGroup) {
-          filletState.lineGroup = new THREE.Group();
-          scene.add(filletState.lineGroup);
-          filletState.baseMat  = new THREE.LineBasicMaterial({ color: 0x8092aa, transparent: true, opacity: 0.75, depthTest: false });
-          // Picked / hovered edges are drawn as solid tubes (below), so these use
-          // bright unlit materials for a bold, clear highlight.
-          filletState.hoverMat = new THREE.MeshBasicMaterial({ color: 0xffb703, depthTest: false });
-          filletState.pickMat  = new THREE.MeshBasicMaterial({ color: 0xff7a1a, depthTest: false });
-        }
-        renderFilletEdges();
-        updateFilletCount();
-        document.getElementById('fillet-hint').textContent =
-          filletState.edges.length ? 'Click an edge to pick it. Click again to unpick.' : 'No sharp edges detected on this solid.';
-      }
-
-      function clearFilletHighlights() {
-        if (filletState.lineGroup) {
-          while (filletState.lineGroup.children.length) {
-            const c = filletState.lineGroup.children[0];
-            filletState.lineGroup.remove(c); if (c.geometry) c.geometry.dispose();
-          }
-        }
-      }
-
-      function renderFilletEdges() {
-        clearFilletHighlights();
-        if (!filletState.lineGroup) return;
-        // Scale the highlight-tube radius to the model so it reads clearly on both
-        // tiny and large parts.
-        let tubeR = 0.5;
-        if (filletState.mesh) {
-          const box = new THREE.Box3().setFromObject(filletState.mesh);
-          const size = new THREE.Vector3(); box.getSize(size);
-          tubeR = Math.max(0.25, Math.min(2.2, size.length() * 0.006));
-        }
-        filletState.edges.forEach((e, idx) => {
-          const isPicked = filletState.picked.has(idx);
-          const isHover = filletState.hoverSet ? filletState.hoverSet.has(idx) : idx === filletState.hovered;
-          if (isPicked || isHover) {
-            // Bold tube along the edge for a clear, thick highlight.
-            const dir = e.b.clone().sub(e.a);
-            const len = dir.length();
-            if (len < 1e-6) return;
-            const geo = new THREE.CylinderGeometry(tubeR, tubeR, len, 6, 1);
-            const tube = new THREE.Mesh(geo, isHover ? filletState.hoverMat : filletState.pickMat);
-            // orient the cylinder (default +Y) along the edge, centre it on the edge
-            tube.position.copy(e.a).add(e.b).multiplyScalar(0.5);
-            tube.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), dir.clone().normalize());
-            tube.renderOrder = 999;
-            filletState.lineGroup.add(tube);
-          } else {
-            const geo = new THREE.BufferGeometry().setFromPoints([e.a, e.b]);
-            const line = new THREE.Line(geo, filletState.baseMat);
-            line.renderOrder = 998;
-            filletState.lineGroup.add(line);
+        const N = pts.length, edgeMap = new Map();
+        tv.forEach((v, t) => {
+          for (let e = 0; e < 3; e++) {
+            const a = v[e], b = v[(e + 1) % 3], k = a < b ? a * N + b : b * N + a;
+            const f = { t, c: v[(e + 2) % 3] };
+            const hit = edgeMap.get(k);
+            if (hit) hit.push(f); else edgeMap.set(k, [f]);
           }
         });
+        const nextTo = new Map();
+        edgeMap.forEach((faces, k) => {
+          if (faces.length < 2 || !faces.some(f => tn[f.t].thin)) return;
+          const ia = Math.floor(k / N), len = pts[ia].distanceTo(pts[k - ia * N]);
+          faces.forEach(f => { if (tn[f.t].thin) faces.forEach(g => { if (g.t !== f.t) { if (!nextTo.has(f.t)) nextTo.set(f.t, []); nextTo.get(f.t).push([g.t, len]); } }); });
+        });
+        settleNeedles(nextTo.keys(), t => nextTo.get(t), (t, o) => tn[t].dot(tn[o]), (t, o) => { tn[t].copy(tn[o]); tn[t].thin = false; });
+        // Two groupings of triangles: exactly flat faces, and "smooth" faces (the
+        // side of a cylinder counts as one, which is what someone clicking expects).
+        const uf = (n) => Int32Array.from({ length: n }, (_, i) => i);
+        const find = (u, i) => { while (u[i] !== i) i = u[i] = u[u[i]]; return i; };
+        const flat = uf(tv.length), smooth = uf(tv.length);
+        const cosFlat = Math.cos(0.2 * Math.PI / 180), cosCrease = Math.cos(CREASE_DEG * Math.PI / 180);
+        const raw = []; let unpaired = 0;
+        edgeMap.forEach((faces, k) => {
+          if (faces.length % 2) unpaired++;
+          if (faces.length < 2) return;
+          let f = faces[0], g = faces[1], dot = tn[f.t].dot(tn[g.t]);
+          for (let i = 0; faces.length > 2 && i < faces.length; i++) for (let j = i + 1; j < faces.length; j++) {
+            const d = tn[faces[i].t].dot(tn[faces[j].t]);
+            if (d < dot) { dot = d; f = faces[i]; g = faces[j]; }
+          }
+          if (tn[f.t].thin || tn[g.t].thin || dot > cosCrease) smooth[find(smooth, f.t)] = find(smooth, g.t);
+          if (dot > cosFlat) flat[find(flat, f.t)] = find(flat, g.t);
+          if (dot > cosCrease || tn[f.t].thin || tn[g.t].thin) return;
+          const ia = Math.floor(k / N), ib = k - ia * N;
+          raw.push({ ia, ib, n1: tn[f.t], n2: tn[g.t], c1: f.c, c2: g.c, t1: f.t, t2: g.t, dead: false, pieces: [{ ia, ib, t1: f.t, t2: g.t }] });
+        });
+
+        // Join the pieces of one straight edge back together.
+        const at = Array.from({ length: N }, () => []);
+        raw.forEach(e => { at[e.ia].push(e); at[e.ib].push(e); });
+        const dirOf = (e) => V3().subVectors(pts[e.ib], pts[e.ia]).normalize();
+        const inLine = (e, f, v) => {               // does the shared point sit on the straight line between the far ends?
+          const a = pts[e.ia === v ? e.ib : e.ia], d = V3().subVectors(pts[f.ia === v ? f.ib : f.ia], a), w = V3().subVectors(pts[v], a), L2 = d.lengthSq();
+          const s = L2 ? w.dot(d) / L2 : -1;
+          if (s <= 0 || s >= 1) return false;
+          const off = w.addScaledVector(d, -s).length();
+          return off < 0.004 && (off < 1e-3 * Math.sqrt(L2) || off < 0.0015);
+        };
+        for (let v = 0; v < N; v++) {
+          if (at[v].length !== 2) continue;
+          const [e, f] = at[v];
+          if (e === f || !inLine(e, f, v)) continue;
+          const same = (p, q) => p.dot(q) > 0.99999;
+          if (!(same(e.n1, f.n1) && same(e.n2, f.n2)) && !(same(e.n1, f.n2) && same(e.n2, f.n1))) continue;
+          const far = f.ia === v ? f.ib : f.ia;
+          if (far === e.ia || far === e.ib) continue;
+          const turned = !(same(e.n1, f.n1) && same(e.n2, f.n2));
+          f.pieces.forEach(q => e.pieces.push(turned ? { ia: q.ia, ib: q.ib, t1: q.t2, t2: q.t1 } : q));
+          if (e.ia === v) e.ia = far; else e.ib = far;
+          f.dead = true;
+          at[far][at[far].indexOf(f)] = e; at[v] = [];
+        }
+
+        const flatVerts = new Map();       // flat face -> its corner points, for measuring width
+        tv.forEach((v, t) => { const r = find(flat, t); let s = flatVerts.get(r); if (!s) flatVerts.set(r, s = new Set()); v.forEach(i => s.add(i)); });
+        const reach = (t, a, d) => { let m = 0; flatVerts.get(find(flat, t)).forEach(i => { m = Math.max(m, (pts[i].x - a.x) * d.x + (pts[i].y - a.y) * d.y + (pts[i].z - a.z) * d.z); }); return m; };
+
+        const verts = pts.map(p => ({ p, edges: [], planes: [] }));
+        const edges = raw.filter(e => !e.dead).map((e, i) => {
+          const a = pts[e.ia], b = pts[e.ib], dir = V3().subVectors(b, a), len = dir.length(); dir.divideScalar(len);
+          const inFace = (c) => { const v = V3().subVectors(pts[c], a); return v.addScaledVector(dir, -v.dot(dir)).normalize(); };
+          const d1 = inFace(e.c1), d2 = inFace(e.c2);
+          verts[e.ia].edges.push(i); verts[e.ib].edges.push(i);
+          return { ia: e.ia, ib: e.ib, a, b, dir, len, n1: e.n1, n2: e.n2, d1, d2, w1: reach(e.t1, a, d1), w2: reach(e.t2, a, d2),
+            ang: Math.acos(Math.max(-1, Math.min(1, e.n1.dot(e.n2)))) * 180 / Math.PI,
+            convex: d2.dot(e.n1) < 0, pieces: e.pieces, regions: [find(smooth, e.t1), find(smooth, e.t2)] };
+        });
+        tv.forEach((v, t) => {
+          if (tn[t].thin) return;
+          v.forEach(i => { const V = verts[i]; if (V.edges.length && !V.planes.some(n => n.dot(tn[t]) > 0.99999)) V.planes.push(tn[t]); });
+        });
+        const keyOf = (a, b) => a < b ? a * N + b : b * N + a, whose = new Map();
+        edges.forEach((e, i) => e.pieces.forEach(q => whose.set(keyOf(q.ia, q.ib), i)));
+        const across = (t, a, b) => { const l = edgeMap.get(keyOf(a, b)), r = l && l.length === 2 ? l.find(f => f.t !== t) : null; return r ? r.t : -1; };
+        const edgeOf = (a, b) => { const i = whose.get(keyOf(a, b)); return i === undefined ? -1 : i; };
+        return { edges, verts, tv, tn, pts, unpaired, across, edgeOf, regionOf: (t) => find(smooth, t) };
       }
 
-      function updateFilletCount() {
-        const el = document.getElementById('fillet-count');
-        if (el) el.textContent = filletState.picked.size;
+      // Every edge around the (smooth) face under a point on the surface.
+      function edgesAroundFace(topo, point, normal) {
+        let best = -1, bd = 0.05; const q = V3(), tri = new THREE.Triangle();
+        topo.tv.forEach((v, t) => {
+          if (topo.tn[t].dot(normal) < 0.9) return;
+          tri.set(topo.pts[v[0]], topo.pts[v[1]], topo.pts[v[2]]).closestPointToPoint(point, q);
+          const d = q.distanceTo(point);
+          if (d < bd) { bd = d; best = t; }
+        });
+        if (best < 0) return [];
+        const r = topo.regionOf(best), out = [];
+        topo.edges.forEach((e, i) => { if (e.regions.includes(r)) out.push(i); });
+        return out;
       }
 
-      function clearFilletPicks() {
-        filletState.picked = new Set();
-        filletState.hovered = -1; filletState.hoverSet = null;
-        renderFilletEdges(); updateFilletCount();
-        document.getElementById('fillet-hint').textContent = 'Picks cleared. Click an edge to pick it.';
+      // ── The slivers ─────────────────────────────────────────────────────────
+      // Everything below treats an inside corner as an outside corner of the empty
+      // space around the part (normals flipped), so one set of rules does both.
+      const FILLET_E = 0.01;        // how far slivers poke past the surface, so cuts are clean
+
+      // ── Making it fit ───────────────────────────────────────────────────────
+      // Cut parts have awkward corners: slivers a hair wide, short edges next to
+      // long ones, faces that taper to a point. One of those must not stop the rest
+      // being rounded, so every edge gets its own size: the one asked for where
+      // there's room, and the largest that fits where there isn't.
+      const SMOOTH_TURN = Math.cos(35 * Math.PI / 180);   // runs bending less than this per step are one curve
+
+      // Which of an edge's straight pieces covers the point `f` of the way along it?
+      function pieceAt(topo, e, f) {
+        const p = e.a.clone().lerp(e.b, f); let best = e.pieces[0], bd = Infinity;
+        if (e.pieces.length > 1) e.pieces.forEach(q => {
+          const s = V3().subVectors(p, topo.pts[q.ia]).dot(e.dir), u = V3().subVectors(topo.pts[q.ib], topo.pts[q.ia]).dot(e.dir);
+          const d = Math.max(0, Math.min(0, u) - s, s - Math.max(0, u));
+          if (d < bd) { bd = d; best = q; }
+        });
+        return { q: best, p };
       }
 
+      // Walk over the surface, square to an edge, from the edge into one of its faces.
+      // Gives the outline as 2D points (ex, ey), its length, and the edge it stopped at.
+      function walkFace(topo, start, side, dir, d, ex, ey, limit) {
+        const { pts, tv, regionOf } = topo, { q, p } = start;
+        let t = side === 1 ? q.t1 : q.t2, a = q.ia, b = q.ib;
+        const A = pts[a], D = V3().subVectors(pts[b], A), L = D.dot(dir) || 1e-9;
+        const f = Math.max(0.02, Math.min(0.98, V3().subVectors(p, A).dot(dir) / L)) + 0.00137;   // never exactly through a corner
+        const o = A.clone().addScaledVector(D, f), h = o.dot(dir), region = regionOf(t);
+        const line = [[0, 0]]; let len = 0, last = o, hit = -1;
+        for (let guard = 0; guard < 400; guard++) {
+          const v = tv[t], c = v.find(i => i !== a && i !== b);
+          const sa = pts[a].dot(dir) - h, sc = pts[c].dot(dir) - h;
+          const na = (sa > 0) === (sc > 0) ? b : a;                                  // leaves between c and na
+          const sn = pts[na].dot(dir) - h, k = sn / ((sn - sc) || 1e-12);
+          const x = pts[na].clone().lerp(pts[c], Math.max(0, Math.min(1, k))), step = V3().subVectors(x, last), sl = step.length();
+          if (sl > 1e-5) {
+            const r = V3().subVectors(x, o); line.push([r.dot(ex), r.dot(ey)]); len += sl; last = x;
+          }
+          if (len >= limit) break;
+          const o2 = topo.across(t, na, c);
+          if (o2 < 0 || regionOf(o2) !== region) { hit = topo.edgeOf(na, c); break; }
+          a = na; b = c; t = o2;
+        }
+        if (line.length < 2) line.push([d.dot(ex) * 1e-3, d.dot(ey) * 1e-3]);
+        return { line, len, hit, ended: len < limit };
+      }
+
+      // Nearest point of an outline to c, carrying straight on past its end.
+      // side +1/-1: which way is "in". Returns the signed distance as well.
+      function nearLine(W, c, side) {
+        const L = W.line; let best = null, run = 0;
+        for (let i = 0; i + 1 < L.length; i++) {
+          const ux = L[i + 1][0] - L[i][0], uy = L[i + 1][1] - L[i][1], l = Math.hypot(ux, uy); if (l < 1e-9) continue;
+          const x = ux / l, y = uy / l, wx = c[0] - L[i][0], wy = c[1] - L[i][1];
+          let s = Math.max(0, wx * x + wy * y); if (i + 2 < L.length) s = Math.min(s, l);
+          const qx = L[i][0] + x * s, qy = L[i][1] + y * s, dx = c[0] - qx, dy = c[1] - qy, dist = Math.hypot(dx, dy);
+          if (!best || dist < best.abs - 1e-9) {
+            const nx = -y * side, ny = x * side, inside = dx * nx + dy * ny >= 0 ? 1 : -1;
+            best = { abs: dist, d: dist * inside, q: [qx, qy], at: run + s, n: dist > 1e-6 ? [dx / dist * inside, dy / dist * inside] : [nx, ny] };
+          }
+          run += l;
+        }
+        return best;
+      }
+      // Rest a ball of radius r against both outlines (or, for a bevel, measure r along each).
+      function restBall(W1, W2, r, theta, chamfer) {
+        if (chamfer) {
+          const along = (W) => { let run = 0; const L = W.line;
+            for (let i = 0; i + 1 < L.length; i++) { const ux = L[i+1][0] - L[i][0], uy = L[i+1][1] - L[i][1], l = Math.hypot(ux, uy); if (l < 1e-9) continue;
+              if (run + l >= r || i + 2 === L.length) { const s = (r - run) / l; return { q: [L[i][0] + ux * s, L[i][1] + uy * s], u: [ux / l, uy / l], at: r }; } run += l; }
+            return null; };
+          const a = along(W1), b = along(W2); if (!a || !b) return null;
+          return { q1: a.q, q2: b.q, n1: [-a.u[1], a.u[0]], n2: [b.u[1], -b.u[0]], at1: r, at2: r };
+        }
+        const k = r / Math.sin(theta / 2), c = [Math.cos(theta / 2) * k, Math.sin(theta / 2) * k];
+        for (let i = 0; i < 24; i++) {
+          const a = nearLine(W1, c, 1), b = nearLine(W2, c, -1); if (!a || !b) return null;
+          const ea = r - a.d, eb = r - b.d;
+          if (Math.abs(ea) + Math.abs(eb) < 1e-5 * r + 1e-7) return { q1: a.q, q2: b.q, n1: a.n, n2: b.n, at1: a.at, at2: b.at, c };
+          const det = a.n[0] * b.n[1] - a.n[1] * b.n[0]; if (Math.abs(det) < 0.02) return null;
+          let dx = (ea * b.n[1] - eb * a.n[1]) / det, dy = (a.n[0] * eb - b.n[0] * ea) / det;
+          const m = Math.hypot(dx, dy), cap = r * 0.7; if (m > cap) { dx *= cap / m; dy *= cap / m; }
+          c[0] += dx; c[1] += dy;
+        }
+        return null;
+      }
+
+      // The cross-section of one edge at one place along it.
+      function sectionAt(topo, e, f, size, chamfer) {
+        const theta = Math.acos(Math.max(-1, Math.min(1, e.d1.dot(e.d2))));
+        const ex = e.d1, ey = V3().copy(e.d2).addScaledVector(ex, -e.d2.dot(ex)).normalize();
+        const limit = 2.3 * (chamfer ? size : size / Math.tan(theta / 2)) + size;
+        const src = e.from || [e, e];                      // a joined edge borrows a face from each of its two halves
+        const W1 = walkFace(topo, pieceAt(topo, src[0], f), src[0] === e ? 1 : e.sides[0], src[0].dir, e.d1, ex, ey, limit);
+        const W2 = walkFace(topo, pieceAt(topo, src[1], f), src[1] === e ? 2 : e.sides[1], src[1].dir, e.d2, ex, ey, limit);
+        return { theta, ex, ey, W1, W2 };
+      }
+
+      // The largest size, up to the one asked for, with room for it on both faces.
+      function roomFor(topo, e, size, chamfer, picked) {
+        let room = size;
+        for (const f of e.len > size * 0.7 ? [0.5, 0.15, 0.85] : [0.5]) {
+          const S = sectionAt(topo, e, f, size, chamfer);
+          const reach = (W) => {
+            if (!W.ended) return Infinity;
+            const h = topo.edges[W.hit];
+            if (h && [h.ia, h.ib].some(v => e.ends.includes(v))) return Infinity;       // meets it at a corner: handled there
+            return W.len * (h && picked.has(W.hit) ? 0.5 : 1) * 0.995;
+          };
+          const r1 = reach(S.W1), r2 = reach(S.W2);
+          const ok = (r) => { const b = restBall(S.W1, S.W2, r, S.theta, chamfer); return b && b.at1 <= r1 && b.at2 <= r2; };
+          if (ok(room)) continue;
+          let lo = 0, hi = room;
+          for (let i = 0; i < 14; i++) { const mid = (lo + hi) / 2; ok(mid) ? lo = mid : hi = mid; }
+          room = lo;
+        }
+        return room;
+      }
+
+      // Leave out details far smaller than the rounding: an edge a fraction of a
+      // millimetre long, and the sliver of a face it leaves behind. The two long
+      // edges either side of such a sliver become the one edge you'd expect.
+      function tidyForSize(topo, picked, size) {
+        const E = topo.edges.map((e, i) => ({ ...e, i, ends: [e.ia, e.ib], all: [i] }));
+        const tiny = Math.min(0.6, size * 0.35), group = new Map(), root = (v) => { while (group.has(v)) v = group.get(v); return v; };
+        const lone = (e, v) => {
+          const out = V3().copy(e.dir).multiplyScalar(e.ib === v ? 1 : -1);
+          return topo.verts[v].edges.every(j => { const f = topo.edges[j]; if (j === e.i) return true;
+            return f.len > e.len * 3 && out.dot(f.dir) * (f.ia === v ? 1 : -1) < SMOOTH_TURN; });
+        };
+        const gone = new Set();
+        E.forEach(e => { if (e.len < tiny && lone(e, e.ia) && lone(e, e.ib)) { gone.add(e.i); const a = root(e.ia), b = root(e.ib); if (a !== b) group.set(b, a); } });
+        const verts = topo.verts.map(v => ({ p: v.p, planes: v.planes })), done = { verts, edges: [] };
+        if (!gone.size) { done.edges = spaceOut(topo, E.filter(e => picked.has(e.i)), size); return done; }
+        const members = new Map();
+        group.forEach((_, v) => { const r = root(v); if (!members.has(r)) members.set(r, [r]); members.get(r).push(v); });
+        E.forEach(e => { if (!gone.has(e.i)) { e.ia = root(e.ia); e.ib = root(e.ib); } });
+        // pairs of edges now lying on top of each other, with the sliver between them
+        const byEnds = new Map(), slivers = [];
+        E.forEach(e => { if (gone.has(e.i) || e.ia === e.ib) return; const k = Math.min(e.ia, e.ib) + '_' + Math.max(e.ia, e.ib); byEnds.has(k) ? byEnds.get(k).push(e) : byEnds.set(k, [e]); });
+        byEnds.forEach(list => {
+          if (list.length !== 2) return;
+          const [e, f] = list; if (e.convex !== f.convex) return;
+          const s = [1, 2].map(x => [1, 2].map(y => [x, y])).flat().find(([x, y]) => e['n' + x].dot(f['n' + y]) > 0.999 && e.regions[x - 1] === f.regions[y - 1]);
+          if (!s) return;
+          const x = 3 - s[0], y = 3 - s[1], n1 = e['n' + x], n2 = f['n' + y];
+          if (n1.dot(n2) > Math.cos(CREASE_DEG * Math.PI / 180) || n1.dot(n2) < -0.98) return;
+          slivers.push(e['n' + s[0]]);
+          e.joined = { f, x, y, n1, n2 }; f.dead = true;
+        });
+        members.forEach((list, r) => {
+          // the point where the real faces would have met
+          const planes = []; list.forEach(v => topo.verts[v].planes.forEach(n => { if (!slivers.some(s => s === n || s.dot(n) > 0.99999) && !planes.some(q => q.n.dot(n) > 0.9999)) planes.push({ n, d: n.dot(topo.pts[v]) }); }));
+          const p = V3(); list.forEach(v => p.add(topo.pts[v])); p.divideScalar(list.length);
+          for (let i = 0; i < 300; i++) planes.forEach(q => p.addScaledVector(q.n, q.d - q.n.dot(p)));
+          if (p.distanceTo(topo.pts[r]) > tiny * 4) p.copy(topo.pts[r]);
+          verts[r] = { p, planes: planes.map(q => q.n) };
+        });
+        E.forEach(e => {
+          if (gone.has(e.i) || e.dead) return;
+          const j = e.joined;
+          if (!picked.has(e.i) && !(j && picked.has(j.f.i))) return;
+          const a = verts[e.ia].p, b = verts[e.ib].p, dir = V3().subVectors(b, a), len = dir.length(); if (len < 1e-4) return;
+          dir.divideScalar(len);
+          const out = { ...e, a, b, dir, len };
+          if (j) {
+            out.n1 = j.n1; out.n2 = j.n2; out.from = [topo.edges[e.i], topo.edges[j.f.i]]; out.sides = [j.x, j.y]; out.all = [e.i, j.f.i];
+            out.ends = [...e.ends, ...j.f.ends]; out.d1 = topo.edges[e.i]['d' + j.x]; out.d2 = topo.edges[j.f.i]['d' + j.y];
+          }
+          [['d1', 'n1'], ['d2', 'n2']].forEach(([d, n]) => { const w = V3().copy(out[d]); w.addScaledVector(out[n], -w.dot(out[n])).addScaledVector(dir, -w.dot(dir)); out[d] = w.normalize(); });
+          done.edges.push(out);
+        });
+        done.edges = spaceOut(topo, done.edges, size);
+        return done;
+      }
+      // A cut curve can have specks of edge between its proper steps. Hand each one to
+      // the step beside it: too short to have a dependable direction of its own.
+      function spaceOut(topo, list, size) {
+        const at = new Map(); list.forEach(e => [e.ia, e.ib].forEach(v => at.has(v) ? at.get(v).push(e) : at.set(v, [e])));
+        const gone = new Set();
+        list.filter(e => e.len < size * 0.25).sort((a, b) => a.len - b.len).forEach(e => {
+          if (e.len >= size * 0.25 || gone.has(e)) return;
+          const nb = [e.ia, e.ib].map(v => { const l = at.get(v); return l.length === 2 && topo.verts[v].edges.length === 2 ? { v, f: l.find(f => f !== e) } : null; })
+            .filter(x => x && x.f && e.len < x.f.len * 0.35 && runsOn(e, x.f, x.v) && x.f.ia !== x.f.ib)      // a speck, not one of many even steps
+           .sort((a, b) => a.f.len - b.f.len)[0];
+          if (!nb) return;
+          const { v, f } = nb, far = e.ia === v ? e.ib : e.ia, p = e.ia === v ? e.b : e.a;
+          if (far === f.ia || far === f.ib) return;
+          if (!f.from) { f.from = [topo.edges[f.i], topo.edges[f.i]]; f.sides = [1, 2]; }
+          if (f.ia === v) { f.ia = far; f.a = p; } else { f.ib = far; f.b = p; }
+          const dir = V3().subVectors(f.b, f.a); f.len = dir.length(); f.dir = dir.divideScalar(f.len);
+          f.all = [...f.all, ...e.all]; f.ends = [...f.ends, ...e.ends];
+          const l = at.get(far); l[l.indexOf(e)] = f; gone.add(e);
+        });
+        return gone.size ? list.filter(e => !gone.has(e)) : list;
+      }
+
+      // Decide a size for every picked edge and build the slivers.
+      //   { cut, fill, strips, sizes: Map(edge -> size), tight: Set(edges made smaller) }
+      function planEdges(topo, picked, size, chamfer) {
+        const key = [size, chamfer, [...picked].sort((a, b) => a - b).join()].join('|');
+        if (topo.plan && topo.plan.key === key) return topo.plan;
+        const T = tidyForSize(topo, picked, size), list = T.edges;
+        list.forEach(e => { e.size = roomFor(topo, e, size, chamfer, picked); });
+        // neighbours along a curve
+        const at = new Map(); list.forEach(e => [e.ia, e.ib].forEach(v => at.has(v) ? at.get(v).push(e) : at.set(v, [e])));
+        const next = new Map(list.map(e => [e, []]));
+        at.forEach((l, v) => l.forEach(e => l.forEach(f => { if (e !== f && runsOn(e, f, v)) next.get(e).push(f); })));
+        list.forEach(e => { e.curved = next.get(e).length > 0; });
+        const level = () => {                              // ease from one size to another along a curve
+          const todo = [...list].sort((a, b) => a.size - b.size);
+          for (let i = 0; i < todo.length; i++) next.get(todo[i]).forEach(f => {
+            const most = todo[i].size + 0.18 * (todo[i].len + f.len) * Math.min(1, Math.tan((180 - f.ang) * Math.PI / 360));
+            if (f.size > most + 1e-6) { f.size = most; todo.push(f); }
+          });
+        };
+        const least = Math.min(0.04, size * 0.5);
+        let built = null;
+        for (let pass = 0; pass < 24; pass++) {
+          level();
+          const use = list.filter(e => e.size >= least);
+          built = buildEdgeSolids(T, use, size, chamfer, topo);
+          if (!built.bad.size) break;
+          const folds = built.folds;
+          built.bad.forEach(e => {
+            if (folds && !next.get(e).length && pass > 11) { e.apart = true; if (pass > 17) e.size = 0; }     // stop blending its corners instead
+            else [e, ...next.get(e)].forEach(f => { f.size *= next.get(e).length || pass > 5 ? 0.85 : 0.94; });
+            [e.ia, e.ib].forEach(v => at.get(v).forEach(f => { if (f !== e && !next.get(e).includes(f) && !e.apart) f.size *= 0.97; }));
+          });
+          built = null;
+        }
+        const plan = { key, sizes: new Map(), tight: new Set(), cut: [], fill: [], strips: [], ...(built || {}) };
+        list.forEach(e => e.all.forEach(i => { if (!picked.has(i)) return; const s = built && e.size >= least ? Math.min(...e.ends2) : 0; plan.sizes.set(i, s); if (s < size * 0.97) plan.tight.add(i); }));
+        return topo.plan = plan;
+      }
+      const runsOn = (e, f, v) => e.convex === f.convex && -e.dir.dot(f.dir) * (e.ia === v ? 1 : -1) * (f.ia === v ? 1 : -1) > SMOOTH_TURN && Math.abs(e.ang - f.ang) < 40;
+
+      // edges: from planEdges, each with its own size. Returns { cut:[soup], fill:[soup],
+      // strips, bad: Set(edges that turned inside out, so are still too big) }.
+      function buildEdgeSolids(T, edges, size, chamfer, topo) {
+        const steps = chamfer ? 1 : Math.max(8, Math.min(24, Math.ceil(Math.PI / 4 / Math.acos(Math.max(0, 1 - 0.01 / Math.max(size, 0.02)))),
+          Math.ceil(edges.reduce((m, e) => Math.max(m, e.ang), 0) / 8)));
+        const at = new Map(), bad = new Set();             // corner -> picked edges there
+        // Edges that share a corner share one size there, the smallest of theirs, and
+        // ease out to their own size along the edge. Different sizes meeting head on
+        // would leave notches and flaps. (Bevels are flat, so they can simply cross.)
+        const sharing = new Map();
+        edges.forEach(e => { if (!e.apart) [e.ia, e.ib].forEach(v => { const k = v + (e.convex ? '+' : '-'); sharing.set(k, Math.min(sharing.get(k) ?? Infinity, e.size)); }); });
+        // Never so steep a change that the rounding looks pinched.
+        if (!chamfer) for (let again = true, n = 0; again && n < 60; n++) {
+          again = false;
+          edges.forEach(e => {
+            if (e.apart) return;
+            const [a, b] = [e.ia, e.ib].map(v => v + (e.convex ? '+' : '-')), ra = sharing.get(a), rb = sharing.get(b), lo = Math.min(ra, rb);
+            const most = lo + 0.2 * (e.curved ? e.len * 1.8 : Math.max(e.len * 0.15, e.len - 2 * lo));
+            if (ra > most + 1e-4) { sharing.set(a, most); again = true; }
+            if (rb > most + 1e-4) { sharing.set(b, most); again = true; }
+          });
+        }
+        const sizeAt = (e, v) => chamfer || e.apart ? e.size : sharing.get(v + (e.convex ? '+' : '-'));
+        const work = edges.map(e => {
+          const s = e.convex ? 1 : -1, S = sectionAt(topo, e, 0.5, e.size, chamfer);
+          e.ends2 = [sizeAt(e, e.ia), sizeAt(e, e.ib)];
+          const w = { e, s, ring: {}, open: {}, comp: null, end: {} };
+          for (const [v, r] of [[e.ia, e.ends2[0]], [e.ib, e.ends2[1]]]) {
+            const same = w.end[e.ia]; w.end[v] = same && same.size === r ? same : profileOf(e, s, S, r);
+            if (!w.end[v]) { bad.add(e); return null; }
+            let l = at.get(v); if (!l) at.set(v, l = []); l.push(w);
+          }
+          return w;
+        }).filter(Boolean);
+        // The outline of the sliver at one place along an edge, for a round of size r.
+        function profileOf(e, s, S, r) {
+          const ball = restBall(S.W1, S.W2, r, S.theta, chamfer);
+          if (!ball) return null;
+          const flat = V => { const L = V.line, u = L[L.length - 1], l = Math.hypot(u[0], u[1]); return L.every(p => Math.abs(p[0] * u[1] - p[1] * u[0]) < 2e-3 * l); };
+          const out = (p) => S.ex.clone().multiplyScalar(p[0]).addScaledVector(S.ey, p[1]);
+          const plain = flat(S.W1) && flat(S.W2);
+          // N: which way each face looks where the round meets it. up: how far to clear the face.
+          const sides = [[ball.q1, ball.n1, S.W1, e.n1, ball.at1], [ball.q2, ball.n2, S.W2, e.n2, ball.at2]].map(([q, n, W, own, far]) => {
+            let up = 0, run = 0;
+            if (!plain) W.line.forEach((p, i) => { if (i) run += Math.hypot(p[0] - W.line[i-1][0], p[1] - W.line[i-1][1]); if (run <= far) up = Math.max(up, -((p[0] - q[0]) * n[0] + (p[1] - q[1]) * n[1])); });
+            return { T: out(q), N: plain ? own.clone().multiplyScalar(s) : out([-n[0], -n[1]]), up: FILLET_E + (plain ? 0 : up + r * 0.02) };
+          });
+          // a fixed handedness, so neighbouring slivers line up point for point
+          if (V3().crossVectors(sides[0].N, sides[1].N).dot(e.dir) < 0) sides.reverse();
+          const [A, B] = sides, N1 = A.N, N2 = B.N, dot = N1.dot(N2);
+          const prof = [null, A.T];
+          if (!chamfer) { const C = out(ball.c); for (let k = 1; k < steps; k++) prof.push(slerpDir(N1, N2, k / steps).multiplyScalar(r).add(C)); }
+          prof.push(B.T);
+          // On a curved wall the round carries straight on until it's clear of the
+          // surface. Stopping dead on it would leave a hairline ledge.
+          if (!plain) [[A, 1, 2], [B, prof.length - 1, prof.length - 2]].forEach(([X, k, k2]) => {
+            const d = V3().subVectors(X.T, prof[k2]).normalize(), rise = d.dot(X.N), lift = X.up * 0.8;
+            prof[k] = X.T.clone().addScaledVector(d, Math.min(r * 0.8, lift / Math.max(rise, 0.02)));
+          });
+          prof[0] = prof[1].clone().addScaledVector(N1, A.up + A.T.dot(N1) - prof[1].dot(N1));
+          const last = prof[prof.length - 1];
+          // where the two cleared faces cross, outside the sharp edge
+          const g1 = A.T.dot(N1) + A.up, g2 = B.T.dot(N2) + B.up, q = 1 - dot * dot;
+          prof.push(last.clone().addScaledVector(N2, B.up + B.T.dot(N2) - last.dot(N2)),
+            q > 0.01 ? N1.clone().multiplyScalar((g1 - g2 * dot) / q).addScaledVector(N2, (g2 - g1 * dot) / q)
+                     : A.T.clone().add(B.T).multiplyScalar(0.5).addScaledVector(N1.clone().add(N2).normalize(), A.T.distanceTo(B.T) + A.up));
+          return { N1, N2, size: r, set: Math.max(A.T.length(), B.T.length()), plain, prof };
+        }
+        if (bad.size || !work.length) return { cut: [], fill: [], strips: [], bad };
+        const m = work[0].end[work[0].e.ia].prof.length;
+        const away = (w, v) => w.e.dir.clone().multiplyScalar(w.e.ia === v ? 1 : -1);
+        const comps = [];
+        work.forEach(w => { w.comp = { s: w.s, P: [] }; comps.push(w.comp); });
+        const join = (a, b) => { if (a.comp === b.comp) return; const dead = b.comp, keep = a.comp; work.forEach(w => { if (w.comp === dead) w.comp = keep; }); };
+        const cells = [];
+
+        at.forEach((list, v) => {
+          const V = T.verts[v], p0 = V.p;
+          const same = list.every(w => w.s === list[0].s);
+          // Three or more rounded edges meeting at a plain corner: roll a ball into it.
+          const P = list.map(w => w.end[v]), r0 = P[0].size;
+          if (!chamfer && same && list.length >= 3 && P.every(p => p.plain && Math.abs(p.size - r0) < 1e-6) && list.every(w => !w.e.apart)) {
+            const planes = [], side = (n) => { let i = planes.findIndex(q => q.dot(n) > 0.9999); if (i < 0) i = planes.push(n) - 1; return i; };
+            const pairs = P.map(p => [side(p.N1), side(p.N2)]);
+            if (planes.length === list.length && V.planes.length === planes.length) {
+              const c = ballCentre(planes, r0), foot = c && list.map(w => c.dot(away(w, v)));
+              const outer = c && ballCentre(planes, -FILLET_E);
+              if (outer && foot.every(f => f > -4 * r0)) {       // it can rest a little past the corner of a skewed one
+                outer.add(p0);
+                list.forEach((w, i) => {
+                  // taken from the ball itself, so the two match exactly
+                  const [a, b] = pairs[i].map(j => planes[j]), ball = (n, r) => n.clone().multiplyScalar(r).add(c).add(p0);
+                  w.ring[v] = P[i].prof.map((_, k) => k === m - 1 ? outer : k === 0 ? ball(a, r0 + FILLET_E) : k === m - 2 ? ball(b, r0 + FILLET_E) : ball(slerpDir(a, b, (k - 1) / steps), r0));
+                });
+                list.forEach(w => join(list[0], w));
+                cells.push({ size: r0, w: list[0], pairs, planes, C: c.add(p0) });
+                return;
+              }
+            }
+          }
+          // Two edges running into each other meet on the plane between them. On a curve
+          // they always do, even beside a third edge or where the size is changing.
+          const meet = (i, j) => {
+            const ti = away(i, v), tj = away(j, v), mn = V3().subVectors(ti, tj), curve = runsOn(i.e, j.e, v);
+            if (mn.length() <= 0.2 || (!curve && (i.e.apart || j.e.apart))) return false;
+            mn.normalize();
+            const slide = (w, t) => w.end[v].prof.map(q => q.clone().addScaledVector(t, -q.dot(mn) / t.dot(mn)));
+            const A = slide(i, ti), B0 = slide(j, tj);
+            const flip = (i.e.ib === v) === (j.e.ib === v);        // drawn in opposite directions
+            const B = flip ? B0.map((q, k) => k < m - 1 ? B0[m - 2 - k] : q) : B0;
+            const tol = curve ? size * 0.6 + 0.05 : size * 0.02 + 0.002;
+            if (!A.every((q, k) => q.distanceTo(B[k]) < tol)) return false;
+            const R = A.map((q, k) => q.clone().add(B[k]).multiplyScalar(0.5).add(p0));
+            i.ring[v] = R;
+            j.ring[v] = flip ? R.map((q, k) => k < m - 1 ? R[m - 2 - k] : q) : R;
+            join(i, j);
+            return true;
+          };
+          if (same && list.length === 2 && meet(list[0], list[1])) return;
+          for (let a = 0; a < list.length && list.length > 2; a++) for (let b = a + 1; b < list.length; b++)
+            if (!list[a].ring[v] && !list[b].ring[v] && list[a].s === list[b].s && runsOn(list[a].e, list[b].e, v)) meet(list[a], list[b]);
+          // Otherwise each one runs out through whatever face it ends on.
+          list.forEach(w => {
+            if (w.ring[v]) return;
+            const out = away(w, v).negate(), { N1, N2, prof, set, size: r } = w.end[v];
+            const ends = V.planes.map(n => n.clone().multiplyScalar(w.s)).filter(n => [N1, N2, w.e.n1, w.e.n2].every((q, k) => n.dot(q) * (k > 1 ? w.s : 1) < 0.94));
+            const exits = ends.filter(n => n.dot(out) > 0.2), walls = ends.filter(n => n.dot(out) < -0.2);
+            const use = exits.length ? exits : walls, off = exits.length ? FILLET_E : 0;
+            const lim = 4 * (set + r);
+            w.ring[v] = prof.map(q => {
+              let s = use.length ? Infinity : 0;
+              use.forEach(n => { s = Math.min(s, (off - q.dot(n)) / out.dot(n)); });
+              return q.clone().add(p0).addScaledVector(out, Math.max(-lim, Math.min(lim, s)));
+            });
+            w.open[v] = true;
+          });
+        });
+
+        // A sliver that has turned inside out means the radius doesn't fit.
+        for (const w of work) {
+          const A = w.ring[w.e.ia], B = w.ring[w.e.ib];
+          for (let k = 0; k < m; k++) if (V3().subVectors(B[k], A[k]).dot(w.e.dir) < -1e-5) { bad.add(w.e); break; }
+        }
+        if (bad.size) return { cut: [], fill: [], strips: [], bad, folds: true };
+        crossings(work, m).forEach(e => bad.add(e));
+        if (bad.size) return { cut: [], fill: [], strips: [], bad };
+
+        const tri = (out, a, b, c) => out.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+        const facing = (out, a, b, c, n) => { V3().crossVectors(V3().subVectors(b, a), V3().subVectors(c, a)).dot(n) < 0 ? tri(out, a, c, b) : tri(out, a, b, c); };
+        const strips = [];                                 // just the new surface, for the highlight
+        work.forEach(w => {
+          const A = w.ring[w.e.ia], B = w.ring[w.e.ib], O = w.comp.P;
+          for (let k = 0; k < m; k++) {
+            const k2 = (k + 1) % m;
+            tri(O, A[k], B[k], B[k2]); tri(O, A[k], B[k2], A[k2]);
+            if (k > 0 && k < m - 3) { tri(strips, A[k], B[k], B[k2]); tri(strips, A[k], B[k2], A[k2]); }
+          }
+          [[A, w.e.ia, false], [B, w.e.ib, true]].forEach(([R, v, end]) => {
+            if (!w.open[v]) return;
+            for (let k = 0; k < m - 2; k++) end ? tri(O, R[m - 1], R[k + 1], R[k]) : tri(O, R[m - 1], R[k], R[k + 1]);
+          });
+        });
+        cells.forEach(cell => {
+          const { planes, C, pairs, size: r0 } = cell, O = cell.w.comp.P;
+          // the ball: a grid between three directions, matching each edge's steps. With
+          // more than three faces it's made of wedges around the middle.
+          const patch = (A, B, D) => {
+            const row = (i) => { const a = slerpDir(A, B, i / steps), b = slerpDir(A, D, i / steps);
+              return Array.from({ length: i + 1 }, (_, j) => (i ? slerpDir(a, b, j / i) : A.clone()).multiplyScalar(r0).add(C)); };
+            let prev = row(0);
+            for (let i = 1; i <= steps; i++) {
+              const cur = row(i);
+              for (let j = 0; j < i; j++) {
+                const add = (a, b, c) => { const n = V3().addVectors(a, b).add(c).multiplyScalar(-1 / 3).add(C); facing(O, a, b, c, n); facing(strips, a, b, c, n); };
+                add(prev[j], cur[j], cur[j + 1]);
+                if (j < i - 1) add(prev[j], cur[j + 1], prev[j + 1]);
+              }
+              prev = cur;
+            }
+          };
+          if (planes.length === 3) patch(...planes);
+          else { const mid = V3(); planes.forEach(n => mid.add(n)); mid.normalize(); pairs.forEach(([a, b]) => patch(mid, planes[a], planes[b])); }
+        });
+        const live = new Set(work.map(w => w.comp));
+        const solids = comps.filter(c => live.has(c)).map(c => ({ s: c.s, soup: weldSoup(c.P) }));
+        solids.forEach(c => orientOutward(c.soup));
+        return { cut: solids.filter(c => c.s > 0).map(c => c.soup), fill: solids.filter(c => c.s < 0).map(c => c.soup), strips, bad };
+      }
+
+      // Rounds that run over each other on a face they share, as they can where it
+      // narrows to a point. Left alone, the surface would fold over itself there.
+      function crossings(work, m) {
+        const faces = new Map(), out = new Set();
+        work.forEach(w => {
+          const A = w.ring[w.e.ia], B = w.ring[w.e.ib], p = w.end[w.e.ia]; if (!p.plain || !w.end[w.e.ib].plain) return;
+          [[p.N1, 1], [p.N2, m - 2]].forEach(([n, k]) => {
+            const d = n.dot(A[k]), key = [...n.toArray().map(x => Math.round(x * 500)), Math.round(d * 20)].join();
+            if (!faces.has(key)) faces.set(key, { n, list: [] });
+            faces.get(key).list.push({ w, a: A[k], b: B[k] });
+          });
+        });
+        faces.forEach(({ n, list }) => {
+          if (list.length < 2) return;
+          const u = V3().set(Math.abs(n.x) < 0.8 ? 1 : 0, Math.abs(n.x) < 0.8 ? 0 : 1, 0).cross(n).normalize(), v = V3().crossVectors(n, u);
+          const S = list.map(({ w, a, b }) => { const p = [a.dot(u), a.dot(v)], q = [b.dot(u), b.dot(v)]; return { w, p, q, lo: Math.min(p[0], q[0]), hi: Math.max(p[0], q[0]) }; }).sort((x, y) => x.lo - y.lo);
+          const turn = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+          const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-4;
+          for (let i = 0; i < S.length; i++) for (let j = i + 1; j < S.length && S[j].lo <= S[i].hi; j++) {
+            const { p, q, w } = S[i], { p: r, q: s, w: x } = S[j];
+            if (w.comp !== x.comp) continue;                              // separate pieces may cross
+            if (near(p, r) || near(p, s) || near(q, r) || near(q, s)) continue;               // meet end to end, as they should
+            if ([w.e.ia, w.e.ib].some(c => (c === x.e.ia || c === x.e.ib) && (w.open[c] || x.open[c]))) continue;
+            if (turn(p, q, r) * turn(p, q, s) < 0 && turn(r, s, p) * turn(r, s, q) < 0) { out.add(w.e); out.add(x.e); }
+          }
+        });
+        return out;
+      }
+
+      // Where a ball of radius r rests against every one of these planes through the
+      // origin (from behind), or null if no one ball touches them all.
+      function ballCentre(planes, r) {
+        let best = null, det = 0.05;
+        for (let i = 0; i < planes.length; i++) for (let j = i + 1; j < planes.length; j++) for (let k = j + 1; k < planes.length; k++) {
+          const [a, b, c] = [planes[i], planes[j], planes[k]];
+          const M = new THREE.Matrix3().set(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z), d = Math.abs(M.determinant());
+          if (d > det) { det = d; best = M; }
+        }
+        if (!best) return null;
+        const p = V3().set(-r, -r, -r).applyMatrix3(best.clone().invert());
+        return planes.every(n => Math.abs(n.dot(p) + r) < 1e-4 * Math.max(1, Math.abs(r))) ? p : null;
+      }
+
+      // Direction between two unit vectors, t of the way round.
+      function slerpDir(a, b, t) {
+        const w = Math.acos(Math.max(-1, Math.min(1, a.dot(b)))), s = Math.sin(w);
+        if (s < 1e-6) return a.clone().lerp(b, t).normalize();
+        return a.clone().multiplyScalar(Math.sin((1 - t) * w) / s).addScaledVector(b, Math.sin(t * w) / s);
+      }
+      // Points computed twice (ball edge and round edge) become exactly equal.
+      function weldSoup(P) {
+        const weld = makeWelder(1e-5), out = new Float32Array(P.length);
+        for (let i = 0; i < P.length; i += 3) { const q = weld(new THREE.Vector3(P[i], P[i + 1], P[i + 2])); out[i] = q.x; out[i + 1] = q.y; out[i + 2] = q.z; }
+        return out;
+      }
+      function orientOutward(P) {
+        let v = 0;
+        const [ox, oy, oz] = P;
+        for (let i = 0; i < P.length; i += 9) {
+          const ax = P[i] - ox, ay = P[i+1] - oy, az = P[i+2] - oz, bx = P[i+3] - ox, by = P[i+4] - oy, bz = P[i+5] - oz, cx = P[i+6] - ox, cy = P[i+7] - oy, cz = P[i+8] - oz;
+          v += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        }
+        if (v < 0) for (let i = 0; i < P.length; i += 9) for (let j = 0; j < 3; j++) { const t = P[i+3+j]; P[i+3+j] = P[i+6+j]; P[i+6+j] = t; }
+      }
+
+      // Two rounds crossing can leave a loose flake behind. Drop any that weren't there before.
+      function withoutCrumbs(body, before) {
+        const split = (c) => {
+          const { P } = c.soup(), weld = makeWelder(1e-4), ids = new Map(), up = [], vol = new Map(), tri = [];
+          const find = (i) => { while (up[i] !== i) i = up[i] = up[up[i]]; return i; };
+          for (let i = 0; i < P.length; i += 9) {
+            const v = [0, 3, 6].map(k => { const r = weld(V3().fromArray(P, i + k)); if (!ids.has(r)) { ids.set(r, up.length); up.push(up.length); } return ids.get(r); });
+            up[find(v[1])] = find(v[0]); up[find(v[2])] = find(v[0]); tri.push(v[0]);
+          }
+          const a = V3(), b = V3(), d = V3(), o = V3().fromArray(P);
+          tri.forEach((v, t) => { const i = t * 9, r = find(v); a.fromArray(P, i).sub(o); b.fromArray(P, i + 3).sub(o); d.fromArray(P, i + 6).sub(o); vol.set(r, (vol.get(r) || 0) + a.dot(b.cross(d)) / 6); });
+          return { vol, of: (t) => find(tri[t]) };
+        };
+        const now = split(body); if (now.vol.size < 2) return body;
+        const had = [...split(before).vol.values()].map(Math.abs), floor = Math.min(...had, before.volume()) * 0.002;
+        const S = body.soup(), keep = []; for (let t = 0; t < S.P.length / 9; t++) if (Math.abs(now.vol.get(now.of(t))) > floor) keep.push(t);
+        if (!keep.length || keep.length === S.P.length / 9) return body;
+        const take = (A, n) => { const out = new Float32Array(keep.length * n); keep.forEach((t, i) => out.set(A.subarray(t * n, t * n + n), i * n)); return out; };
+        return window.CSGEngine.fromSoup({ P: take(new Float32Array(S.P), 9), C: take(new Float32Array(S.C), 9), U: take(new Float32Array(S.U), 6), clean: S.clean });
+      }
+
+      // Round (or bevel) the picked edges. Returns geometry in the mesh's own
+      // space, or throws with a message worth showing.
+      function filletGeometry(mesh, topo, picked, size, chamfer) {
+        const CSG = window.CSGEngine;
+        const tools = planEdges(topo, picked, size, chamfer);
+        if (!tools.cut.length && !tools.fill.length) throw new Error('no room');
+        const before = CSG.fromMesh(mesh); let body = before;
+        const solid = (P) => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(P, 3)); return CSG.fromMesh(new THREE.Mesh(g, colourOf)); };
+        const colourOf = new THREE.MeshBasicMaterial();
+        const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+        if (mat && mat.color && !mat.vertexColors) colourOf.color.copy(mat.color);
+        const all = (list) => list.map(solid).reduce((a, b) => a.union(b));
+        if (tools.cut.length) body = body.subtract(all(tools.cut));
+        if (tools.fill.length) body = body.union(all(tools.fill));
+        body = withoutCrumbs(body, before);
+        const v0 = before.volume(), v1 = body.volume();
+        if (!body.triangleCount || !(v1 > 0) || (!tools.fill.length && v1 > v0 * 1.0001) || (!tools.cut.length && v1 < v0 * 0.9999)) throw new Error('unsafe');
+        const geo = CSG.toGeometry(body);
+        if (!(mat && mat.vertexColors)) geo.deleteAttribute('color');
+        geo.applyMatrix4(mesh.matrixWorld.clone().invert());
+        if (mesh.matrixWorld.determinant() < 0) {          // mirrored part: keep it right side out
+          for (const k in geo.attributes) { const A = geo.attributes[k], n = A.itemSize, d = A.array;
+            for (let i = 0; i < A.count; i += 3) for (let j = 0; j < n; j++) { const t = d[(i+1)*n+j]; d[(i+1)*n+j] = d[(i+2)*n+j]; d[(i+2)*n+j] = t; } }
+        }
+        geo.computeVertexNormals();
+        return geo;
+      }
       // ═══════════════════════════════════════════════════════════════════════
       //   PAINT — recolour a whole object, or flood a single coplanar face region.
       //   Uses per-vertex colours so one mesh can hold many colours (a box can have
@@ -2016,7 +3094,7 @@
           mesh.castShadow = false; mesh.receiveShadow = true;
           scene.add(mesh); objects.push(mesh);
           selected.forEach(o => setEmissive(o, 0x000000));
-          selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+          selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
           saveHistory(); updateStatus(); updateFloatingHUD();
           banner(`Artwork placed as a ${w.toFixed(0)}×${h.toFixed(0)} mm image.`);
         };
@@ -2033,6 +3111,7 @@
         list: () => historyTimeline,
         index: () => historyIndex,
         jump: (i) => jumpToHistory(i),
+        state: () => window.ms3D ? ms3D.state() : {},
         limit: HISTORY_LIMIT
       }]);
 
@@ -2254,109 +3333,142 @@
       // rounded surface: both faces are inset by the setback and a cylindrical arc
       // of `radius` tangent to both faces is stitched across the edge.
 
-      // ── Edge picking: screen-space hit test + "connected" similarity select ──
-      // Picking used a fixed 4 mm world tolerance, so on a small part everything
-      // was in range and on a curve (a cylinder rim is 96 tiny segments) one click
-      // got one sliver. Now the hit test is in screen pixels, and — like a magic
-      // wand — Connected mode grows the pick along neighbouring edges that carry
-      // on smoothly and have a similar crease angle, so one click takes a whole rim.
+      // ── Edge rounding, part 2: picking edges, live preview, applying ────────
+      // Tap an edge to pick it (a curved rim counts as one edge). Tap a face to
+      // pick every edge around it. The part shows the result straight away; Apply
+      // makes it permanent.
       const filletPickOpts = { connected: true, tol: 40 };
       function filletTolerances() {
         const t = Math.max(0, Math.min(100, filletPickOpts.tol)) / 100;
         return { dihedral: 3 + t * 40, turn: 6 + t * 60 };     // degrees
       }
-      const _fpA = new THREE.Vector3(), _fpB = new THREE.Vector3();
+      const filletSize = () => Math.max(0.05, parseFloat(document.getElementById('bld-fillet-rad').value) || 2);
+      const filletIsChamfer = () => filletState.profile === 'chamfer';
+
+      function beginFilletEdgePicking() {
+        resetFillet();
+        const mesh = selected[0];
+        if (!mesh || mesh.userData.isSketch || !mesh.geometry) { filletSay('Tap a solid to start.'); return; }
+        mesh.updateMatrixWorld(true);
+        filletState.mesh = mesh;
+        filletState.topo = analyseEdges(mesh);
+        filletState.edges = filletState.topo.edges;
+        if (!filletState.lineGroup) { filletState.lineGroup = new THREE.Group(); scene.add(filletState.lineGroup); }
+        renderFilletEdges(); updateFilletCount();
+        if (!filletState.edges.length) filletSay('This solid has no sharp edges to round.');
+      }
+      function resetFillet() {
+        clearFilletPreview();
+        filletState.mesh = null; filletState.topo = null; filletState.edges = [];
+        filletState.picked = new Set(); filletState.hovered = -1; filletState.hoverSet = null;
+        clearFilletHighlights(); updateFilletCount();
+      }
+      function clearFilletHighlights() { if (filletState.lineGroup) emptyGroup(filletState.lineGroup); }
+      function filletSay(msg, warn) {
+        ['fillet-hint', 't3-fillet-info'].forEach(id => { const el = document.getElementById(id); if (el) { el.textContent = msg; el.classList.toggle('warn', !!warn); } });
+      }
+
+      function renderFilletEdges() {
+        const g = filletState.lineGroup; if (!g) return;
+        emptyGroup(g);
+        const base = [], hov = [], pick = [];
+        filletState.edges.forEach((e, i) => {
+          const list = filletState.hoverSet && filletState.hoverSet.has(i) ? hov : filletState.picked.has(i) ? pick : base;
+          list.push(e.a.x, e.a.y, e.a.z, e.b.x, e.b.y, e.b.z);
+        });
+        // Edges you can see are solid; ones round the back are only hinted at.
+        if (base.length) g.add(fatLines(base, { color: 0x2c343c, width: 1.6, opacity: .9 }), fatLines(base, { color: 0x2c343c, width: 1, opacity: .18, onTop: true }));
+        if (pick.length) g.add(fatLines(pick, { color: 0xff8a2b, width: filletState.preview ? 1.6 : 3.6, onTop: true, order: 996 }));
+        if (hov.length) g.add(fatLines(hov, { color: 0xffd166, width: 4.4, onTop: true, order: 997 }));
+        if (window.invalidate3D) window.invalidate3D();
+      }
+
+      // Smooth runs, so a 96-sided rim reads as "1 edge".
+      function filletRunCount(of) {
+        const left = new Set(of || filletState.picked); let n = 0;
+        while (left.size) { const s = left.values().next().value; filletGrowChain(s, true).forEach(i => left.delete(i)); left.delete(s); n++; }
+        return n;
+      }
+      function updateFilletCount() {
+        const n = filletState.picked.size ? filletRunCount() : 0;
+        const el = document.getElementById('fillet-count'); if (el) el.textContent = n;
+        ['bld-fillet-run', 't3-fillet-run', 'bld-fillet-clear', 't3-fillet-clear'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = !n; });
+        ['bld-fillet-all', 't3-fillet-all'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = !filletState.edges.length; });
+        if (!filletState.mesh || !filletState.edges.length) { if (!filletState.mesh) filletSay('Tap a solid to start.'); return; }
+        if (!n) { filletState.max = 0; filletSay('Tap an edge, or a face for all its edges.'); return; }
+        const fit = filletFit();
+        filletSay(`${n} edge${n > 1 ? 's' : ''} · ${fit.note || filletSize().toFixed(1) + ' mm'}`, !!fit.note);
+      }
+      // What the size asked for turns into on the edges that are picked.
+      function filletFit() {
+        const plan = planEdges(filletState.topo, filletState.picked, filletSize(), filletIsChamfer());
+        const tight = [...plan.tight].map(i => plan.sizes.get(i)), got = tight.filter(s => s > 0);
+        filletState.max = got.length || !tight.length ? Math.min(filletSize(), ...got) : 0;     // smallest size in use
+        if (!tight.length) return { plan, note: '' };
+        if (!got.length && tight.length === plan.sizes.size) return { plan, note: 'no room to round these', none: true };
+        const n = filletRunCount(plan.tight), all = n === filletRunCount(), lo = Math.min(...got), hi = Math.max(...got);
+        const who = all ? (n > 1 ? 'they get' : 'it gets') : `${n} tight one${n > 1 ? 's' : ''} get${n > 1 ? '' : 's'}`;
+        const what = !got.length ? 'left sharp' : hi - lo < 0.1 ? `${lo.toFixed(lo < 1 ? 2 : 1)} mm` : `${lo.toFixed(1)}–${hi.toFixed(1)} mm`;
+        return { plan, note: got.length ? `${who} ${what}` : `${n} tight one${n > 1 ? 's' : ''} left sharp` };
+      }
+      function filletPicksChanged() {
+        updateFilletCount(); renderFilletEdges(); scheduleFilletPreview();
+      }
+      function clearFilletPicks() { filletState.picked = new Set(); filletState.hovered = -1; filletState.hoverSet = null; filletPicksChanged(); }
+      function pickAllFilletEdges() { filletState.edges.forEach((e, i) => { if (e.convex) filletState.picked.add(i); }); filletPicksChanged(); }
+
+      // ── Hit test, in screen pixels ──────────────────────────────────────────
+      const _fpA = new THREE.Vector3(), _fpB = new THREE.Vector3(), _fpRay = new THREE.Raycaster();
       function pickFilletEdgeUnderCursor() {
         if (!filletState.edges.length) return -1;
         const el = renderer.domElement, W = el.clientWidth, H = el.clientHeight;
-        const mx = (mouse.x + 1) / 2 * W, my = (1 - mouse.y) / 2 * H;
-        const tolPx = (matchMedia && matchMedia('(pointer: coarse)').matches) ? 24 : 12;
-        let best = -1, bestD = tolPx, bestZ = Infinity;
+        const mx = (mouse.x + 1) / 2 * W, my = (1 - mouse.y) / 2 * H, tol = pickPx(11, 22);
+        const near = [], from = [];      // from: pixel offset from the pointer to each edge
         filletState.edges.forEach((e, idx) => {
           _fpA.copy(e.a).project(camera); _fpB.copy(e.b).project(camera);
-          if (_fpA.z > 1 && _fpB.z > 1) return;
-          const ax = (_fpA.x + 1) / 2 * W, ay = (1 - _fpA.y) / 2 * H;
-          const bx = (_fpB.x + 1) / 2 * W, by = (1 - _fpB.y) / 2 * H;
+          if (_fpA.z > 1 || _fpB.z > 1) return;
+          const ax = (_fpA.x + 1) / 2 * W, ay = (1 - _fpA.y) / 2 * H, bx = (_fpB.x + 1) / 2 * W, by = (1 - _fpB.y) / 2 * H;
           const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
-          let s = L2 > 1e-9 ? ((mx - ax) * dx + (my - ay) * dy) / L2 : 0;
-          s = Math.max(0, Math.min(1, s));
-          const px = ax + dx * s, py = ay + dy * s;
-          const d = Math.hypot(mx - px, my - py);
-          const z = _fpA.z + (_fpB.z - _fpA.z) * s;
-          // nearest on screen wins; among near-ties prefer the one in front
-          if (d < bestD - 1.5 || (d < bestD + 1.5 && z < bestZ)) { bestD = Math.min(bestD, d); bestZ = z; best = idx; }
+          const s = Math.max(0, Math.min(1, L2 > 1e-9 ? ((mx - ax) * dx + (my - ay) * dy) / L2 : 0));
+          const ox = ax + dx * s - mx, oy = ay + dy * s - my, d = Math.hypot(ox, oy);
+          from[idx] = { ox, oy, d };
+          if (d < tol) near.push({ idx, d, s });
         });
-        return best;
+        near.sort((a, b) => a.d - b.d);
+        // Edges hidden behind the part can't be picked through it.
+        let best = -1, score = Infinity;
+        near.slice(0, 8).forEach(c => {
+          const e = filletState.edges[c.idx], p = e.a.clone().lerp(e.b, c.s), dir = p.clone().sub(camera.position), len = dir.length();
+          _fpRay.set(camera.position, dir.normalize()); _fpRay.far = len * 0.998 - 0.02;
+          const hidden = _fpRay.intersectObject(filletState.mesh, false).length > 0;
+          if (!hidden && c.d < score) { score = c.d; best = c.idx; }
+        });
+        if (best < 0 || from[best].d < 6) return best;
+        // On a small face every edge is within reach. Near its middle, mean the face.
+        const hit = raycaster.intersectObject(filletState.mesh, false)[0]; if (!hit) return best;
+        const b = from[best], n = hit.face.normal.clone().transformDirection(filletState.mesh.matrixWorld);
+        let opposite = Infinity;
+        edgesAroundFace(filletState.topo, hit.point, n).forEach(i => { const f = from[i]; if (f && f.ox * b.ox + f.oy * b.oy < -0.5 * f.d * b.d) opposite = Math.min(opposite, f.d); });
+        return b.d > opposite * 0.55 ? -1 : best;
       }
 
-      // Adjacency between merged feature edges, by shared endpoint.
-      function filletAdjacency() {
-        if (filletState._adj && filletState._adjFor === filletState.edges) return filletState._adj;
-        // Cluster endpoints within 0.01 mm (checking neighbouring grid cells) so
-        // boolean output whose seam points differ by a hair still connects.
-        const grid = new Map(), reps = [];
-        const key = p => {
-          const ix = Math.round(p.x * 100), iy = Math.round(p.y * 100), iz = Math.round(p.z * 100);
-          for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
-            const hit = grid.get((ix + a) + ',' + (iy + b) + ',' + (iz + c));
-            if (hit !== undefined && reps[hit].distanceTo(p) < 0.01) return 'v' + hit;
-          }
-          const id = reps.length; reps.push(p); grid.set(ix + ',' + iy + ',' + iz, id);
-          return 'v' + id;
-        };
-        const byPt = new Map();
-        filletState.edges.forEach((e, i) => {
-          e._ka = key(e.a); e._kb = key(e.b);
-          [e._ka, e._kb].forEach(k => { let a = byPt.get(k); if (!a) byPt.set(k, a = []); a.push(i); });
-        });
-        filletState._adj = byPt; filletState._adjFor = filletState.edges;
-        return byPt;
-      }
-      // Grow from a seed edge like a magic wand: step to neighbours that continue
-      // smoothly (small turn) and have a similar crease angle to the seed.
-      function filletGrowChain(seed) {
-        const edges = filletState.edges;
-        if (!filletPickOpts.connected || seed < 0) return [seed];
-        const adj = filletAdjacency();
-        const { dihedral, turn } = filletTolerances();
-        const cosTurn = Math.cos(THREE.MathUtils.degToRad(turn));
-        const seedAng = edges[seed].ang || 90;
-        const out = new Set([seed]);
-        const stack = [seed];
+      // Follow a run of edges that carries on smoothly with a similar crease.
+      function filletGrowChain(seed, onlyPicked) {
+        const { edges, topo } = filletState;
+        if (!topo || seed < 0 || (!filletPickOpts.connected && !onlyPicked)) return [seed];
+        const { dihedral, turn } = filletTolerances(), cosTurn = Math.cos(THREE.MathUtils.degToRad(turn));
+        const out = new Set([seed]), stack = [seed], s0 = edges[seed];
         while (stack.length) {
-          const i = stack.pop(); const e = edges[i];
-          for (const [k, here, other] of [[e._ka, e.a, e.b], [e._kb, e.b, e.a]]) {
-            const dirIn = here.clone().sub(other).normalize();          // arriving at `here`
-            let grew = false, sawAny = false;
-            const consider = (j, from, to) => {
-              const f = edges[j];
-              const dirOut = to.clone().sub(from).normalize();           // leaving `here`
-              if (dirIn.dot(dirOut) < cosTurn) return false;              // too sharp a turn
-              if (Math.abs((f.ang || 90) - seedAng) > dihedral) return false; // different crease
-              out.add(j); stack.push(j); return true;
-            };
-            (adj.get(k) || []).forEach(j => {
-              if (j === i) return;
-              sawAny = true;
-              if (out.has(j)) return;
-              const f = edges[j];
-              if (consider(j, here, f._ka === k ? f.b : f.a)) grew = true;
+          const i = stack.pop(), e = edges[i];
+          [e.ia, e.ib].forEach(v => {
+            const dirIn = e.dir.clone().multiplyScalar(e.ib === v ? 1 : -1);
+            topo.verts[v].edges.forEach(j => {
+              if (out.has(j) || (onlyPicked && !filletState.picked.has(j))) return;
+              const f = edges[j], dirOut = f.dir.clone().multiplyScalar(f.ia === v ? 1 : -1);
+              if (dirIn.dot(dirOut) < cosTurn || f.convex !== s0.convex || Math.abs(f.ang - s0.ang) > dihedral) return;
+              out.add(j); stack.push(j);
             });
-            // Dead end with nothing attached: boolean seams can leave a tiny gap
-            // in the crease (an edge that isn't detected). Hop it if the next
-            // edge carries straight on within a short distance.
-            if (!grew && !sawAny) {
-              const gap = Math.max(0.3, e.a.distanceTo(e.b) * 1.5);
-              let bestJ = -1, bestD = gap, bestNear = null, bestFar = null;
-              edges.forEach((f, j) => {
-                if (out.has(j)) return;
-                const da = f.a.distanceTo(here), db = f.b.distanceTo(here);
-                const d = Math.min(da, db);
-                if (d < bestD) { bestD = d; bestJ = j; bestNear = da < db ? f.a : f.b; bestFar = da < db ? f.b : f.a; }
-              });
-              if (bestJ >= 0) consider(bestJ, bestNear, bestFar);
-            }
-          }
+          });
         }
         return [...out];
       }
@@ -2364,654 +3476,100 @@
       function filletHover() {
         if (activeTool !== 'fillet' || !filletState.edges.length) return;
         const idx = pickFilletEdgeUnderCursor();
-        if (idx !== filletState.hovered) {
-          filletState.hovered = idx;
-          filletState.hoverSet = idx >= 0 ? new Set(filletGrowChain(idx)) : null;
-          renderFilletEdges();
-        }
+        if (idx === filletState.hovered) return;
+        filletState.hovered = idx;
+        filletState.hoverSet = idx >= 0 ? new Set(filletGrowChain(idx)) : null;
+        renderer.domElement.style.cursor = idx >= 0 ? 'pointer' : '';
+        renderFilletEdges();
       }
 
+      // Returns true when the tap was used up here (rather than choosing a new solid).
       function filletClickPick() {
         if (!filletState.edges.length) return false;
         const idx = pickFilletEdgeUnderCursor();
-        if (idx < 0) return false;
-        const chain = filletGrowChain(idx);
-        const removing = filletState.picked.has(idx);
-        chain.forEach(i => removing ? filletState.picked.delete(i) : filletState.picked.add(i));
-        renderFilletEdges(); updateFilletCount();
-        const n = filletState.picked.size;
-        document.getElementById('fillet-hint').textContent = n
-          ? `${n} edge segment${n > 1 ? 's' : ''} picked${chain.length > 1 ? ` (last click took ${chain.length} connected)` : ''} — set a radius and Fillet picked.`
-          : 'Click an edge to pick it.';
+        let set = idx >= 0 ? filletGrowChain(idx) : null;
+        if (!set) {
+          const hit = raycaster.intersectObjects(objects.filter(o => o.visible && !o.userData.isSketch), true)[0];
+          if (!hit) return filletState.picked.size > 0;       // a stray tap shouldn't lose the picks
+          if (hit.object !== filletState.mesh) return false;
+          const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+          set = edgesAroundFace(filletState.topo, hit.point, n);
+          if (!set.length) return true;
+        }
+        const removing = set.every(i => filletState.picked.has(i));
+        set.forEach(i => removing ? filletState.picked.delete(i) : filletState.picked.add(i));
+        filletState.hoverSet = null; filletState.hovered = -1;
+        filletPicksChanged();
         return true;
       }
 
-      // Group picked edges into connected chains, ordered end to end.
-      function filletPickedChains() {
-        const edges = filletState.edges; filletAdjacency();
-        const left = new Set(filletState.picked); const chains = [];
-        while (left.size) {
-          const start = left.values().next().value; left.delete(start);
-          const list = [start];
-          // walk both directions
-          const ptOf = {}; edges.forEach(e => { ptOf[e._ka] = e.a; ptOf[e._kb] = e.b; });
-          const walk = (fromKey, toFront) => {
-            let k = fromKey;
-            for (;;) {
-              let nxt = [...left].find(j => edges[j]._ka === k || edges[j]._kb === k);
-              if (nxt === undefined) {
-                // bridge a small seam gap (see filletGrowChain)
-                const here = ptOf[k]; let bd = 0.6;
-                left.forEach(j => { const d = Math.min(edges[j].a.distanceTo(here), edges[j].b.distanceTo(here)); if (d < bd) { bd = d; nxt = j; } });
-                if (nxt === undefined) break;
-                const ej = edges[nxt];
-                k = ej.a.distanceTo(here) <= ej.b.distanceTo(here) ? ej._ka : ej._kb;
-              }
-              left.delete(nxt);
-              toFront ? list.unshift(nxt) : list.push(nxt);
-              k = edges[nxt]._ka === k ? edges[nxt]._kb : edges[nxt]._ka;
-            }
-          };
-          walk(edges[start]._kb, false); walk(edges[start]._ka, true);
-          // ordered points
-          const pts = [];
-          let cur;
-          if (list.length === 1) { pts.push(edges[list[0]].a.clone(), edges[list[0]].b.clone()); }
-          else {
-            const e0 = edges[list[0]], e1 = edges[list[1]];
-            const dB = Math.min(e0.b.distanceTo(e1.a), e0.b.distanceTo(e1.b));
-            const dA = Math.min(e0.a.distanceTo(e1.a), e0.a.distanceTo(e1.b));
-            cur = dB <= dA ? 'b' : 'a';
-            pts.push((cur === 'b' ? e0.a : e0.b).clone(), (cur === 'b' ? e0.b : e0.a).clone());
-            for (let t = 1; t < list.length; t++) {
-              const e = edges[list[t]], last = pts[pts.length - 1];
-              const nearA = e.a.distanceTo(last) <= e.b.distanceTo(last);
-              if ((nearA ? e.a : e.b).distanceTo(last) > 1e-2) pts.push((nearA ? e.a : e.b).clone());   // gap: keep both ends
-              pts.push((nearA ? e.b : e.a).clone());
-            }
-          }
-          const closed = pts.length > 3 && pts[0].distanceTo(pts[pts.length - 1]) < 1e-2;
-          if (closed) pts.pop();
-          // maximum turn along the chain decides which fillet method fits
-          let maxTurn = 0;
-          const n = pts.length;
-          for (let i = 1; i < (closed ? n + 1 : n - 1); i++) {
-            const p0 = pts[(i - 1 + n) % n], p1 = pts[i % n], p2 = pts[(i + 1) % n];
-            const t = p1.clone().sub(p0).normalize().dot(p2.clone().sub(p1).normalize());
-            maxTurn = Math.max(maxTurn, Math.acos(Math.max(-1, Math.min(1, t))) * 180 / Math.PI);
-          }
-          chains.push({ ids: list, pts, closed, maxTurn });
-        }
-        return chains;
+      // ── Live preview ────────────────────────────────────────────────────────
+      // The real part is left untouched: a stand-in with the new shape is drawn,
+      // and the original is masked only for the moment it is being painted, so
+      // nothing about it can end up in a save, an export or the undo history.
+      const LIVE_LIMIT = 60000;           // triangles; bigger parts update on Apply only
+      let _filletTimer = null;
+      const filletKey = () => [filletSize(), filletState.profile, [...filletState.picked].sort((a, b) => a - b).join()].join('|');
+      function scheduleFilletPreview() {
+        clearTimeout(_filletTimer);
+        if (!filletState.picked.size) { clearFilletPreview(); renderFilletEdges(); return; }
+        _filletTimer = setTimeout(showFilletPreview, 30);
+      }
+      function showFilletPreview() {
+        const { mesh, topo, picked } = filletState;
+        if (!mesh || !picked.size) return;
+        clearFilletPreview();
+        if (!window.CSGEngine.isFast() || topo.tv.length > LIVE_LIMIT) { renderFilletEdges(); return; }
+        try {
+          const geo = filletGeometry(mesh, topo, picked, filletSize(), filletIsChamfer());
+          creaseNormals(geo, CREASE_DEG);
+          const pm = new THREE.Mesh(geo, mesh.material);
+          pm.raycast = () => {}; pm.matrixAutoUpdate = false; pm.matrix.copy(mesh.matrixWorld); pm.castShadow = true; pm.receiveShadow = true;
+          const lines = new THREE.LineSegments(new THREE.BufferGeometry(), _edgeMat);
+          lines.geometry.setAttribute('position', new THREE.BufferAttribute(featureEdgePositions(geo, CREASE_DEG), 3)); lines.raycast = () => {};
+          pm.add(lines); scene.add(pm);
+          let kept = null;
+          mesh.onBeforeRender = (r, s, c, g, m) => { kept = [m.colorWrite, m.depthWrite]; m.colorWrite = false; m.depthWrite = false; };
+          mesh.onAfterRender = (r, s, c, g, m) => { if (kept) { m.colorWrite = kept[0]; m.depthWrite = kept[1]; kept = null; } };
+          filletState.preview = { mesh: pm, of: mesh, geo, key: filletKey() };
+        } catch (err) { if (err.message !== 'no room' && err.message !== 'unsafe') console.warn('Edge preview:', err); }
+        renderFilletEdges();
+      }
+      function clearFilletPreview() {
+        clearTimeout(_filletTimer);
+        const p = filletState.preview; if (!p) return;
+        filletState.preview = null;
+        scene.remove(p.mesh); p.mesh.children[0].geometry.dispose();
+        if (p.geo !== p.of.geometry) p.geo.dispose();
+        delete p.of.onBeforeRender; delete p.of.onAfterRender;
+        if (window.invalidate3D) window.invalidate3D();
       }
 
-      // Fillet a smoothly curving chain (a circular rim, a rounded outline) in
-      // one go: sweep the rolling-ball profile along the chain as a single solid
-      // and cut it away (convex edges) or add it (inside corners) with the
-      // boolean engine. The straight-edge method faceted a curve into 96 separate
-      // fillets with 96 corner patches; this gives one continuous round.
-      function buildChainFilletSolid(chain, radius, chamfer) {
-        const edges = filletState.edges;
-        const { pts, closed, ids } = chain;
-        const n = pts.length;
-        if (n < 2) return null;
-        // per-segment face data, with face 1 / face 2 kept on the same side
-        const segs = [];
-        for (let i = 0; i < (closed ? n : n - 1); i++) {
-          const a = pts[i], b = pts[(i + 1) % n];
-          const e = edges[ids.find(j => (edges[j].a.distanceTo(a) < 0.011 && edges[j].b.distanceTo(b) < 0.011) || (edges[j].a.distanceTo(b) < 0.011 && edges[j].b.distanceTo(a) < 0.011))];
-          const dirAB = b.clone().sub(a).normalize();
-          if (!e || !e.c1 || !e.c2) {
-            // a bridged seam gap: carry the neighbouring segment's faces across
-            const pv = segs[segs.length - 1];
-            if (!pv) return null;
-            segs.push(Object.assign({}, pv, { dir: dirAB })); continue;
+      function filletPickedEdges() {
+        const { mesh, topo, picked } = filletState;
+        if (!mesh) return banner('Tap a solid first, then pick its edges.');
+        if (!picked.size) return banner('Pick at least one edge first.');
+        const size = filletSize(), chamfer = filletIsChamfer(), n = filletRunCount();
+        const fit = filletFit();
+        if (fit.none) return banner('There\'s no room to round these edges.');
+        const run = () => {
+          let geo;
+          if (filletState.preview && filletState.preview.key === filletKey()) geo = filletState.preview.geo;
+          else try { geo = filletGeometry(mesh, topo, picked, size, chamfer); }
+          catch (err) {
+            console.warn('Edge rounding:', err);
+            return banner('⚠️ That didn\'t come out cleanly, so nothing was changed. Try a smaller size or fewer edges, or Modify → Fix model first.');
           }
-          let s = { n1: e.n1.clone(), n2: e.n2.clone(), c1: e.c1, c2: e.c2 };
-          const prev = segs[segs.length - 1];
-          if (prev && s.n1.dot(prev.n1) + s.n2.dot(prev.n2) < s.n1.dot(prev.n2) + s.n2.dot(prev.n1)) {
-            s = { n1: s.n1, n2: s.n2, c1: s.c1, c2: s.c2 };
-            [s.n1, s.n2] = [s.n2, s.n1]; [s.c1, s.c2] = [s.c2, s.c1];
-          }
-          const dir = b.clone().sub(a).normalize();
-          const inFace = (c) => { const v = c.clone().sub(a); v.addScaledVector(dir, -v.dot(dir)); return v.normalize(); };
-          s.u1 = inFace(s.c1); s.u2 = inFace(s.c2); s.dir = dir;
-          segs.push(s);
-        }
-        const convex = segs[0].u2.dot(segs[0].n1) < 0;
-        const e = Math.max(0.25, radius * 0.35);
-        const rings = [];
-        for (let i = 0; i < n; i++) {
-          const sa = segs[closed ? (i - 1 + n) % n : Math.max(0, i - 1)];
-          const sb = segs[closed ? i % n : Math.min(segs.length - 1, i)];
-          const t = sa.dir.clone().add(sb.dir).normalize();
-          const n1 = sa.n1.clone().add(sb.n1).normalize(), n2 = sa.n2.clone().add(sb.n2).normalize();
-          let d1 = new THREE.Vector3().crossVectors(n1, t).normalize(); if (d1.dot(sa.u1.clone().add(sb.u1)) < 0) d1.negate();
-          let d2 = new THREE.Vector3().crossVectors(n2, t).normalize(); if (d2.dot(sa.u2.clone().add(sb.u2)) < 0) d2.negate();
-          const theta = Math.acos(Math.max(-1, Math.min(1, d1.dot(d2))));
-          if (theta < 0.1 || theta > Math.PI - 0.05) return null;
-          const P = pts[i];
-          const set = radius / Math.tan(theta / 2);
-          const T1 = P.clone().addScaledVector(d1, set), T2 = P.clone().addScaledVector(d2, set);
-          const ring = [];
-          if (convex) ring.push(T1.clone().addScaledVector(n1, e));
-          ring.push(T1);
-          if (!chamfer) {
-            const C = P.clone().addScaledVector(d1.clone().add(d2).normalize(), radius / Math.sin(theta / 2));
-            const v1 = T1.clone().sub(C), v2 = T2.clone().sub(C);
-            const arc = Math.acos(Math.max(-1, Math.min(1, v1.dot(v2) / (v1.length() * v2.length()))));
-            const steps = 12;   // fixed, so every profile ring has the same point count
-            const axis = new THREE.Vector3().crossVectors(v1, v2).normalize();
-            for (let k = 1; k < steps; k++) ring.push(C.clone().add(v1.clone().applyAxisAngle(axis, arc * k / steps)));
-          }
-          ring.push(T2);
-          if (convex) {
-            ring.push(T2.clone().addScaledVector(n2, e));
-            ring.push(P.clone().addScaledVector(n1.clone().add(n2).normalize(), e * 1.6));
-          } else {
-            ring.push(P.clone().addScaledVector(n1.clone().add(n2).normalize(), -e * 1.6));
-          }
-          rings.push(ring);
-        }
-        // open chains: run a hair past each end so the round doesn't stop short
-        if (!closed) {
-          const ext = (ring, dir) => ring.map(p => p.clone().addScaledVector(dir, e * 0.5));
-          rings[0] = ext(rings[0], segs[0].dir.clone().negate());
-          rings[n - 1] = ext(rings[n - 1], segs[segs.length - 1].dir);
-        }
-        const m = rings[0].length;
-        const P = [];
-        const tri = (a, b, c) => P.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
-        const R = closed ? n : n - 1;
-        for (let i = 0; i < R; i++) {
-          const A = rings[i], B = rings[(i + 1) % n];
-          for (let k = 0; k < m; k++) {
-            const k2 = (k + 1) % m;
-            tri(A[k], B[k], B[k2]); tri(A[k], B[k2], A[k2]);
-          }
-        }
-        if (!closed) {   // cap both ends with a fan from the last (outer/inner) point
-          const cap = (ring, flip) => { const o = ring[m - 1];
-            for (let k = 0; k < m - 2; k++) flip ? tri(o, ring[k + 1], ring[k]) : tri(o, ring[k], ring[k + 1]); };
-          cap(rings[0], false); cap(rings[n - 1], true);
-        }
-        const g = new THREE.BufferGeometry();
-        g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
-        // make sure it's outward-facing (positive signed volume)
-        let vol = 0; const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
-        for (let i = 0; i < P.length; i += 9) {
-          a.set(P[i], P[i + 1], P[i + 2]); b.set(P[i + 3], P[i + 4], P[i + 5]); c.set(P[i + 6], P[i + 7], P[i + 8]);
-          vol += a.dot(b.clone().cross(c)) / 6;
-        }
-        if (vol < 0) {
-          const pa = g.attributes.position.array;
-          for (let i = 0; i < pa.length; i += 9) for (let j = 0; j < 3; j++) { const t = pa[i + 3 + j]; pa[i + 3 + j] = pa[i + 6 + j]; pa[i + 6 + j] = t; }
-        }
-        g.computeVertexNormals();
-        return { geo: g, convex };
-      }
-
-      function filletCurvedChains(mesh, chains, radius, chamfer) {
-        const CSG = window.CSGEngine;
-        let done = 0, failed = 0;
-        chains.forEach(ch => {
-          const sol = buildChainFilletSolid(ch, radius, chamfer);
-          if (!sol) { failed++; return; }
-          const cutter = new THREE.Mesh(sol.geo, new THREE.MeshStandardMaterial());
-          cutter.updateMatrixWorld(true); mesh.updateMatrixWorld(true);
-          try {
-            const A = CSG.fromMesh(mesh), B = CSG.fromMesh(cutter);
-            const res = sol.convex ? A.subtract(B) : A.union(B);
-            const geo = CSG.toGeometry(res);
-            if (!geo.attributes.position.count) { failed++; return; }
-            const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-            if (!(mat && mat.vertexColors)) geo.deleteAttribute('color');
-            mesh.geometry.dispose();
-            mesh.geometry = geo;
-            mesh.position.set(0, 0, 0); mesh.rotation.set(0, 0, 0); mesh.scale.set(1, 1, 1);
-            recenterMeshTransform(mesh);
-            done++;
-          } catch (err) { console.error(err); failed++; }
-          sol.geo.dispose();
-        });
-        return { done, failed };
-      }
-
-      function filletPickedEdges(chamfer) {
-        if (!filletState.mesh) return banner("⚠️ Select a solid and pick some edges first.");
-        if (filletState.picked.size === 0) return banner("⚠️ Click at least one edge to pick it first.");
-        const chamferMode = chamfer || window._chamferMode || false;
-        const chains = filletPickedChains();
-        const curved = chains.filter(c => c.pts.length >= 4 && c.maxTurn < 45);
-        if (!curved.length) return filletStraightEdges(chamfer);
-        const radius = chamferMode
-          ? (parseFloat(document.getElementById('chamfer-size').value) || 2)
-          : (parseFloat(document.getElementById('bld-fillet-rad').value) || 2);
-        const mesh = filletState.mesh;
-        // straight picks that aren't part of a curve are done afterwards with the
-        // existing method, re-found on the new geometry by position
-        const curvedIds = new Set(); curved.forEach(c => c.ids.forEach(i => curvedIds.add(i)));
-        const straight = [...filletState.picked].filter(i => !curvedIds.has(i)).map(i => filletState.edges[i]);
-        banner(`${chamferMode ? 'Chamfering' : 'Rounding'} ${curved.length} curved edge${curved.length > 1 ? 's' : ''}…`);
-        setTimeout(() => {
-          const undoGeo = mesh.geometry.clone();
-          const undoXf = [mesh.position.clone(), mesh.rotation.clone(), mesh.scale.clone()];
-          const r = filletCurvedChains(mesh, curved, radius, chamferMode);
-          if (!r.done) {
-            mesh.geometry.dispose(); mesh.geometry = undoGeo;
-            mesh.position.copy(undoXf[0]); mesh.rotation.copy(undoXf[1]); mesh.scale.copy(undoXf[2]);
-            banner(`⚠️ Couldn't round that curve at ${radius} mm — try a smaller radius.`);
-            beginFilletEdgePicking(); return;
-          }
-          undoGeo.dispose();
-          if (straight.length) {
-            beginFilletEdgePicking();
-            filletState.edges.forEach((e, i) => {
-              if (straight.some(s => (s.a.distanceTo(e.a) < 0.05 && s.b.distanceTo(e.b) < 0.05) || (s.a.distanceTo(e.b) < 0.05 && s.b.distanceTo(e.a) < 0.05))) filletState.picked.add(i);
-            });
-            if (filletState.picked.size) { filletStraightEdges(chamfer); return; }
-          }
-          saveHistory(); updateFloatingHUD(); updateStatus();
-          banner(`${chamferMode ? 'Chamfered' : 'Rounded'} ${r.done} curved edge${r.done > 1 ? 's' : ''} at ${radius} mm${r.failed ? ` (${r.failed} skipped)` : ''}.`);
+          const old = mesh.geometry; mesh.geometry = geo;
+          clearFilletPreview(); old.dispose();
+          geo.computeBoundingBox(); geo.computeBoundingSphere();
+          const what = `${chamfer ? 'Bevelled' : 'Rounded'} ${n} edge${n > 1 ? 's' : ''}`;
+          saveHistory(what); updateFloatingHUD(); updateStatus();
+          banner(`${what} at ${size.toFixed(1)} mm${fit.note ? ' — ' + fit.note : ''}.`);
           beginFilletEdgePicking();
-        }, 30);
+        };
+        if (filletState.preview) run(); else { banner(chamfer ? 'Bevelling…' : 'Rounding…'); setTimeout(run, 30); }
       }
-
-      function filletStraightEdges(chamfer) {
-        if (!filletState.mesh) return banner("⚠️ Select a solid and pick some edges first.");
-        if (filletState.picked.size === 0) return banner("⚠️ Click at least one edge to pick it first.");
-        // Chamfer and fillet share this routine; `chamfer` (or the legacy global)
-        // switches the edge profile from a round to a flat bevel. Captured here so
-        // the deferred work below uses the right mode regardless of timing.
-        const chamferMode = chamfer || window._chamferMode || false;
-        const radius = chamferMode
-          ? (parseFloat(document.getElementById('chamfer-size').value) || 2)
-          : (parseFloat(document.getElementById('bld-fillet-rad').value) || 2);
-        const mesh = filletState.mesh;
-        banner(chamferMode ? "Chamfering picked edges…" : "Filleting picked edges…");
-
-        setTimeout(() => {
-          // Re-assert the mode inside the deferred work so filletOneEdge reads it
-          // correctly (a plain global could have been reset by now).
-          window._chamferMode = chamferMode;
-          try {
-            mesh.updateMatrixWorld(true);
-            // A fillet/chamfer only removes material, so the object must not grow.
-            // Capture the size first; if the rebuilt mesh is bigger, the arc was
-            // built on the wrong side (a known failure on awkward edges) and we roll
-            // back to the saved geometry instead of leaving a ballooned solid.
-            const _preBox = new THREE.Box3().setFromObject(mesh);
-            const _preSize = _preBox.getSize(new THREE.Vector3());
-            const _preGeom = mesh.geometry.clone();
-            const g = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry;
-            const pos = g.attributes.position;
-            const m = mesh.matrixWorld;
-
-            // Gather all triangles in WORLD space.
-            let tris = [];
-            for (let i = 0; i < pos.count; i += 3) {
-              tris.push([
-                V3().fromBufferAttribute(pos, i).applyMatrix4(m),
-                V3().fromBufferAttribute(pos, i+1).applyMatrix4(m),
-                V3().fromBufferAttribute(pos, i+2).applyMatrix4(m)
-              ]);
-            }
-
-            let warned = false, done = 0;
-            const pickedEdges = [...filletState.picked].map(idx => filletState.edges[idx]);
-
-            // Find corners shared by 2+ picked edges — these get a smooth spherical
-            // blend instead of flat end caps.
-            const endpoints = [];
-            pickedEdges.forEach(e => { endpoints.push(e.a.clone(), e.b.clone()); });
-            const sharedCorners = [];
-            endpoints.forEach(p => {
-              const count = endpoints.filter(q => q.distanceTo(p) < 1e-3).length;
-              if (count >= 2 && !sharedCorners.some(c => c.distanceTo(p) < 1e-3)) sharedCorners.push(p);
-            });
-
-            const allOpenEnds = [];
-            pickedEdges.forEach(edge => {
-              const res = filletOneEdge(tris, edge, radius, sharedCorners);
-              if (res.ok) { tris = res.tris; done++; if (res.openEnds) allOpenEnds.push(...res.openEnds); }
-              else if (!warned) { warned = true; banner("⚠️ " + res.reason + " — did a best-effort round on tricky edges."); }
-              if (!res.ok && res.tris) tris = res.tris; // best effort
-            });
-
-            // Blend each shared corner with a spherical patch that seams the open arc
-            // ends together, so the corner reads as one continuous rounded radius.
-            sharedCorners.forEach(corner => {
-              const ends = allOpenEnds.filter(e => e.corner.distanceTo(corner) < 1e-3);
-              if (ends.length >= 2) buildCornerSphere(tris, corner, ends, radius);
-            });
-
-            // Rebuild geometry from world tris, recenter into the mesh.
-            let arr = new Float32Array(tris.length * 9);
-            tris.forEach((t, i) => { for (let j = 0; j < 3; j++) { arr[i*9+j*3]=t[j].x; arr[i*9+j*3+1]=t[j].y; arr[i*9+j*3+2]=t[j].z; } });
-            // Stitch the seams where the new round meets the old faces (same
-            // T-junction repair the booleans use) so the result stays watertight.
-            try {
-              let P = Array.from(arr), C = new Array(P.length).fill(1), U = new Array(P.length / 3 * 2).fill(0);
-              for (let pass = 0; pass < 3; pass++) { const r = window.CSGEngine._fixTJunctions(P, C, U); P = r.P; C = r.C; U = r.U; if (!r.fixed) break; }
-              arr = new Float32Array(P);
-            } catch (e) { console.warn('fillet seam repair skipped', e); }
-            const ng = new THREE.BufferGeometry();
-            ng.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-            // Filleting regenerates the topology, so the old per-vertex paint can't
-            // be carried across. If the material was set up for vertex colours (the
-            // mesh had been painted), a colourless geometry would make three.js read
-            // every colour as black. Attach a solid-white colour buffer so the mesh
-            // keeps its base material colour instead of turning black.
-            const fMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-            if (fMat && fMat.vertexColors) {
-              ng.setAttribute('color', new THREE.BufferAttribute(new Float32Array(arr.length).fill(1), 3));
-            }
-            ng.computeVertexNormals();
-            mesh.geometry.dispose();
-            mesh.geometry = ng;
-            mesh.updateMatrixWorld(true);
-            // Safety check: did the fillet expand the object? Allow a tiny tolerance
-            // for arc bulge, but a real growth means the operation went wrong.
-            const _postSize = new THREE.Box3().setFromObject(mesh).getSize(new THREE.Vector3());
-            const grew = _postSize.x > _preSize.x + radius * 0.5 + 0.5 ||
-                         _postSize.y > _preSize.y + radius * 0.5 + 0.5 ||
-                         _postSize.z > _preSize.z + radius * 0.5 + 0.5;
-            if (grew) {
-              mesh.geometry.dispose();
-              mesh.geometry = _preGeom;   // roll back to the pre-fillet geometry
-              mesh.updateMatrixWorld(true);
-              clearFilletHighlights();
-              filletState.picked = new Set(); filletState.hovered = -1;
-              updateFilletCount();
-              banner("⚠️ That fillet would have expanded the part — rolled back. Try a smaller radius or a different edge.");
-              beginFilletEdgePicking();
-              return;
-            }
-            _preGeom.dispose();
-            // Render both sides so a mis-wound arc triangle can never show as a black
-            // hole. (Solids for printing are exported watertight regardless.)
-            if (mesh.material && !Array.isArray(mesh.material)) mesh.material.side = THREE.DoubleSide;
-            recenterMeshTransform(mesh);
-
-            clearFilletHighlights();
-            filletState.edges = []; filletState.picked = new Set(); filletState.hovered = -1;
-            updateFilletCount();
-            saveHistory(); updateFloatingHUD();
-            if (!warned) banner(`${chamferMode ? 'Chamfered' : 'Filleted'} ${done} edge${done>1?'s':''} at ${radius} mm.`);
-            // re-detect edges on the new geometry so more can be picked
-            beginFilletEdgePicking();
-          } catch (err) {
-            console.error(err); banner(`⚠️ ${chamferMode ? 'Chamfer' : 'Fillet'} failed on this mesh — try a smaller ${chamferMode ? 'bevel' : 'radius'}.`);
-          } finally {
-            window._chamferMode = false;   // always clear so the next op defaults to fillet
-          }
-        }, 30);
-      }
-
-
-      // Blend the open arc ends that meet at a shared corner into a smooth spherical
-      // corner. Each arc that stops short at the corner leaves an open ring (a half-
-      // circle of vertices). Those rings all lie on a common sphere of `radius`
-      // centred just inside the corner; we find that centre, then fill the spherical
-      // patch between the open ends with a fan of small triangles on the sphere.
-      function buildCornerSphere(tris, corner, ends, radius) {
-        // Sphere centre: average of the arc-end centres (each already sits at the
-        // right inset distance), then refined to be equidistant from the boundary.
-        let centre = new THREE.Vector3();
-        ends.forEach(e => centre.add(e.centre));
-        centre.multiplyScalar(1 / ends.length);
-
-        // Gather the open ring boundary vertices, deduped.
-        const boundary = [];
-        ends.forEach(e => {
-          e.ring.forEach(v => {
-            if (!boundary.some(b => b.distanceTo(v) < 1e-4)) boundary.push(v.clone());
-          });
-        });
-        if (boundary.length < 3) return;
-
-        // Refine the centre so every boundary vertex is ~radius away.
-        for (let iter = 0; iter < 8; iter++) {
-          const target = new THREE.Vector3();
-          boundary.forEach(v => {
-            const dir = v.clone().sub(centre).normalize();
-            target.add(v.clone().sub(dir.multiplyScalar(radius)));
-          });
-          target.multiplyScalar(1 / boundary.length);
-          centre.copy(target);
-        }
-
-        // Corner apex on the sphere, along centre → original corner vertex.
-        const apexDir = corner.clone().sub(centre).normalize();
-        const apex = centre.clone().add(apexDir.clone().multiplyScalar(radius));
-
-        // Order boundary vertices by angle around the apex axis so we can fan them.
-        let uAxis = Math.abs(apexDir.x) < 0.9 ? new THREE.Vector3(1,0,0) : new THREE.Vector3(0,1,0);
-        uAxis = uAxis.sub(apexDir.clone().multiplyScalar(uAxis.dot(apexDir))).normalize();
-        const wAxis = new THREE.Vector3().crossVectors(apexDir, uAxis).normalize();
-        const ordered = boundary.slice().sort((p, q) => {
-          const ap = Math.atan2(p.clone().sub(centre).dot(wAxis), p.clone().sub(centre).dot(uAxis));
-          const aq = Math.atan2(q.clone().sub(centre).dot(wAxis), q.clone().sub(centre).dot(uAxis));
-          return ap - aq;
-        });
-
-        const onSphere = (p) => centre.clone().add(p.clone().sub(centre).normalize().multiplyScalar(radius));
-        const pushOut = (a, b, c) => {
-          const nrm = new THREE.Vector3().crossVectors(b.clone().sub(a), c.clone().sub(a));
-          const centroid = a.clone().add(b).add(c).multiplyScalar(1/3);
-          if (nrm.dot(centroid.clone().sub(centre)) < 0) tris.push([a.clone(), c.clone(), b.clone()]);
-          else tris.push([a.clone(), b.clone(), c.clone()]);
-        };
-        for (let i = 0; i < ordered.length; i++) {
-          const b0 = ordered[i], b1 = ordered[(i + 1) % ordered.length];
-          const mid = onSphere(b0.clone().add(b1).multiplyScalar(0.5));
-          pushOut(apex, b0, mid);
-          pushOut(mid, b0, b1);
-          pushOut(apex, mid, b1);
-        }
-      }
-
-      // Fillet a single straight edge shared by two flat faces. Returns
-      // {ok, tris, reason}. Uses an exact triangle/plane clip (not vertex nudging)
-      // so tessellated faces never leave stray triangles poking through the arc.
-      function filletOneEdge(tris, edge, radius, cornerPoints) {
-        const A = edge.a, B = edge.b;
-        const edgeLen = A.distanceTo(B);
-        if (edgeLen < 1e-4) return { ok: false, tris, reason: "Edge too short" };
-        const edgeDir = B.clone().sub(A).normalize();
-        const n1 = edge.n1.clone(), n2 = edge.n2.clone();
-
-        // Interior dihedral between the two faces.
-        const dotN = Math.max(-1, Math.min(1, n1.dot(n2)));
-        const dihedral = Math.acos(dotN);
-        const halfOpen = (Math.PI - dihedral) / 2;
-        if (halfOpen < 0.05 || halfOpen > Math.PI/2 - 0.01) return { ok: false, tris, reason: "Edge angle can't take a clean fillet" };
-
-        const setback = radius / Math.tan(halfOpen);
-        // Coplanarity tolerance for deciding a triangle truly belongs to face 1/2
-        // (as opposed to some other face that merely shares the same normal, e.g.
-        // a parallel face elsewhere on the model).
-        const planeEps = Math.max(1e-3, edgeLen * 1e-4);
-
-        const triNormal = (t) => V3().crossVectors(t[1].clone().sub(t[0]), t[2].clone().sub(t[0])).normalize();
-
-        // Inset direction for each face: in the face plane, perpendicular to the edge,
-        // pointing away from the other face (into solid material).
-        const insetDir = (faceN, otherN) => {
-          let d = V3().crossVectors(faceN, edgeDir).normalize();
-          if (d.dot(otherN) > 0) d.multiplyScalar(-1);
-          return d;
-        };
-        const d1 = insetDir(n1, n2), d2 = insetDir(n2, n1);
-        const bis = d1.clone().add(d2).normalize();
-        const centreDist = radius / Math.sin(halfOpen);
-
-        // Classify a triangle as belonging to face 1 or face 2: its normal must
-        // align with the face normal AND every vertex must lie in that face's
-        // plane (the plane through the edge with that normal). This is stricter
-        // than a normal-only test, so an unrelated parallel face elsewhere on the
-        // model is never mistaken for the face touching this edge.
-        const faceOf = (t) => {
-          const tN = triNormal(t);
-          const a1 = Math.abs(tN.dot(n1)), a2 = Math.abs(tN.dot(n2));
-          const onPlane1 = t.every(v => Math.abs(v.clone().sub(A).dot(n1)) < planeEps);
-          const onPlane2 = t.every(v => Math.abs(v.clone().sub(A).dot(n2)) < planeEps);
-          if (a1 > 0.9 && a1 >= a2 && onPlane1) return 1;
-          if (a2 > 0.9 && onPlane2) return 2;
-          return 0;
-        };
-
-        // Clip a triangle against the half-space (p - planePoint)·planeNormal >= 0,
-        // keeping only the part on the "kept" side. Returns 0, 1, or 2 triangles —
-        // an exact geometric cut, so no tessellated triangle can ever straddle the
-        // setback boundary and poke through the arc.
-        const clipTriangle = (t, planePoint, planeNormal) => {
-          const d = t.map(v => v.clone().sub(planePoint).dot(planeNormal));
-          const eps = 1e-7;
-          const poly = [];
-          for (let i = 0; i < 3; i++) {
-            const j = (i + 1) % 3;
-            const di = d[i], dj = d[j];
-            if (di >= -eps) poly.push(t[i]);
-            if ((di > eps && dj < -eps) || (di < -eps && dj > eps)) {
-              const s = di / (di - dj);
-              poly.push(t[i].clone().lerp(t[j], s));
-            }
-          }
-          if (poly.length < 3) return [];
-          if (poly.length === 3) return [[poly[0], poly[1], poly[2]]];
-          const tris2 = [];
-          for (let k = 1; k < poly.length - 1; k++) tris2.push([poly[0], poly[k], poly[k+1]]);
-          return tris2;
-        };
-
-        // Distance from a point to the (infinite) edge line.
-        const distToEdgeLine = (p) => {
-          const along = p.clone().sub(A).dot(edgeDir);
-          const foot = A.clone().add(edgeDir.clone().multiplyScalar(along));
-          return p.clone().sub(foot).length();
-        };
-        // Perpendicular (in-face) distance from the edge, measured along the inset
-        // direction for the given face. This is what the clip is really about.
-        const perpFromEdge = (p, dir) => p.clone().sub(A).dot(dir);
-
-        const out = [];
-        let movedCount = 0;
-        tris.forEach(t => {
-          const f = faceOf(t);
-          if (f === 0) { out.push(t); return; }
-          const dir = f === 1 ? d1 : d2;
-          const planePoint = A.clone().add(dir.clone().multiplyScalar(setback));
-          const clipped = clipTriangle(t, planePoint, dir);
-          if (!clipped.length) { movedCount++; return; } // whole tri inside band → dropped
-          // Guard against clip artifacts: keep a clipped piece only if it truly sits
-          // outside the setback band (its closest vertex is at/behind the tangent
-          // line). Any sliver that still intrudes toward the edge is dropped so it
-          // can never poke through the arc.
-          clipped.forEach(ct => {
-            const minPerp = Math.min(...ct.map(v => perpFromEdge(v, dir)));
-            if (minPerp >= setback - 1e-3) out.push(ct);
-          });
-          movedCount++;
-        });
-
-        if (movedCount === 0) return { ok: false, tris: out, reason: "Couldn't find the edge's two faces" };
-
-        // The clipped faces leave a boundary of vertices sitting on each tangent
-        // line — at every tessellation step along the edge, not just the two ends.
-        // If the arc only spanned end-to-end, its straight quad edges would miss
-        // those intermediate points and leave cracks. So we collect every distinct
-        // "along-edge" position that appears on either tangent line and build an arc
-        // ring at each, so the rounded strip seams exactly to the cut faces.
-        const t1AtEnd = A.clone().add(d1.clone().multiplyScalar(setback));   // tangent line 1 passes here
-        const t2AtEnd = A.clone().add(d2.clone().multiplyScalar(setback));
-        const onTangent1 = (p) => Math.abs(p.clone().sub(t1AtEnd).dot(d1)) < 1e-3 && Math.abs(p.clone().sub(A).dot(n1)) < planeEps;
-        const onTangent2 = (p) => Math.abs(p.clone().sub(t2AtEnd).dot(d2)) < 1e-3 && Math.abs(p.clone().sub(A).dot(n2)) < planeEps;
-
-        const alongSet = new Set([0, edgeLen]);
-        out.forEach(t => t.forEach(v => {
-          if (onTangent1(v) || onTangent2(v)) {
-            let a = v.clone().sub(A).dot(edgeDir);
-            a = Math.max(0, Math.min(edgeLen, a));
-            alongSet.add(Math.round(a * 1000) / 1000);
-          }
-        }));
-
-        // If an endpoint is a shared corner (where other filleted edges meet), pull
-        // the arc back by `radius` there and leave that end open — a spherical corner
-        // patch built afterwards will blend the meeting arcs into a smooth ball.
-        const corners = cornerPoints || [];
-        const aIsCorner = corners.some(c => c.distanceTo(A) < 1e-3);
-        const bIsCorner = corners.some(c => c.distanceTo(B) < 1e-3);
-        const startAlong = aIsCorner ? Math.min(radius, edgeLen * 0.49) : 0;
-        const endAlong   = bIsCorner ? edgeLen - Math.min(radius, edgeLen * 0.49) : edgeLen;
-        // keep only the along-values inside the trimmed span, plus the two trimmed ends
-        let alongs = [...alongSet].filter(a => a > startAlong + 1e-4 && a < endAlong - 1e-4);
-        alongs.unshift(startAlong); alongs.push(endAlong);
-        alongs = [...new Set(alongs.map(a => Math.round(a * 1000) / 1000))].sort((x, y) => x - y);
-
-        // In chamfer mode we collapse the arc to a single straight segment, giving
-        // a flat 45° bevel instead of a rounded fillet.
-        const arcSteps = window._chamferMode ? 1 : Math.max(6, Math.ceil(radius * 3));
-        const ringAt = (along) => {
-          const pEdge = A.clone().add(edgeDir.clone().multiplyScalar(along));
-          const centre = pEdge.clone().add(bis.clone().multiplyScalar(centreDist));
-          const t1 = pEdge.clone().add(d1.clone().multiplyScalar(setback));
-          const v1 = t1.clone().sub(centre).normalize();
-          const t2 = pEdge.clone().add(d2.clone().multiplyScalar(setback));
-          const v2 = t2.clone().sub(centre).normalize();
-          let ang = Math.acos(Math.max(-1, Math.min(1, v1.dot(v2))));
-          let axis = V3().crossVectors(v1, v2).normalize();
-          const ring = [];
-          for (let s = 0; s <= arcSteps; s++) {
-            const q = new THREE.Quaternion().setFromAxisAngle(axis, ang * (s/arcSteps));
-            ring.push(centre.clone().add(v1.clone().applyQuaternion(q).multiplyScalar(radius)));
-          }
-          return { ring, centre };
-        };
-
-        const rings = alongs.map(a => ringAt(a));
-        const arcCentreMid = rings[0].centre.clone().add(rings[rings.length-1].centre).multiplyScalar(0.5);
-
-        // Emit each arc quad as two triangles, forcing OUTWARD winding.
-        const pushOutward = (p, q, r) => {
-          const nrm = V3().crossVectors(q.clone().sub(p), r.clone().sub(p));
-          const centroid = p.clone().add(q).add(r).multiplyScalar(1/3);
-          const outDir = centroid.clone().sub(arcCentreMid);
-          if (nrm.dot(outDir) < 0) out.push([p.clone(), r.clone(), q.clone()]);
-          else out.push([p.clone(), q.clone(), r.clone()]);
-        };
-        for (let k = 0; k < rings.length - 1; k++) {
-          const r0 = rings[k].ring, r1 = rings[k+1].ring;
-          for (let s = 0; s < r0.length - 1; s++) {
-            pushOutward(r0[s], r1[s], r1[s+1]);
-            pushOutward(r0[s], r1[s+1], r0[s+1]);
-          }
-        }
-
-        // Cap the two ends of the arc with a flat fan — but only at a FREE end (not a
-        // shared corner). A shared-corner end is left open so the spherical corner
-        // patch can seam onto it, giving a smooth rounded corner instead of a flat tab.
-        const capEnd = (ringData, endNormal) => {
-          const ring = ringData.ring, centre = ringData.centre;
-          for (let s = 0; s < ring.length - 1; s++) {
-            const p = centre, q = ring[s], r = ring[s+1];
-            const nrm = V3().crossVectors(q.clone().sub(p), r.clone().sub(p));
-            if (nrm.dot(endNormal) < 0) out.push([p.clone(), r.clone(), q.clone()]);
-            else out.push([p.clone(), q.clone(), r.clone()]);
-          }
-        };
-        if (!aIsCorner) capEnd(rings[0], edgeDir.clone().multiplyScalar(-1));
-        if (!bIsCorner) capEnd(rings[rings.length-1], edgeDir.clone());
-
-        // Report open corner ends so the caller can blend them with a sphere patch.
-        const openEnds = [];
-        if (aIsCorner) openEnds.push({ corner: A.clone(), ring: rings[0].ring, centre: rings[0].centre });
-        if (bIsCorner) openEnds.push({ corner: B.clone(), ring: rings[rings.length-1].ring, centre: rings[rings.length-1].centre });
-
-        return { ok: true, tris: out, reason: "", openEnds };
-      }
-
       // ── Ruler / measuring tool ──────────────────────────────────────────
       // Draws a small marker at each clicked point and a dashed "ghost" line
       // between them with a floating distance label. Nothing here is added to
@@ -3191,55 +3749,64 @@
       // Sketch snapping options — toggleable, so free drawing is still possible.
       let sketchSnap = { grid: false, gridSize: 5, points: true, angle: false, angleStep: 15 };
 
-      function snapPoint(pt) {
-        let snapRadius = 4.0;
-        let closestPt = null;
-        let minDist = snapRadius;
-        activeSketch.isSnapped = false;
-
-        // 1) Snap to existing endpoints and midpoints (geometry snapping).
-        if (sketchSnap.points) {
-          activeSketch.segments.forEach(seg => {
-            const d1 = pt.distanceTo(seg.p1);
-            if (d1 < minDist) { minDist = d1; closestPt = seg.p1.clone(); }
-            const d2 = pt.distanceTo(seg.p2);
-            if (d2 < minDist) { minDist = d2; closestPt = seg.p2.clone(); }
-            // midpoint
-            const mid = seg.p1.clone().add(seg.p2).multiplyScalar(0.5);
-            const dm = pt.distanceTo(mid);
-            if (dm < minDist) { minDist = dm; closestPt = mid; }
+      // Snaps within a fixed distance on screen, whatever the zoom: ends first,
+      // then middles and centres, then anywhere along a line. `free` skips the
+      // angle rules (used while dragging points).
+      function snapPoint(pt, free) {
+        activeSketch.isSnapped = false; activeSketch.snapKind = null; activeSketch.guide = null;
+        const px = sketchPx(), reach = pickPx(11, 20) * px, tmp = activeSketch.tempPoints || [];
+        const take = (p, kind) => { pt.copy(p); activeSketch.isSnapped = true; activeSketch.snapKind = kind; return pt; };
+        if (sketchSnap.points && !(free && activeSketch.drag && !activeSketch.drag.moved)) {
+          const segs = activeSketch.drag ? activeSketch.drag.orig : activeSketch.segments;
+          let best = null, bd = reach, kind = null;
+          const see = (p, k, bias) => { if (activeSketch.drag && p.distanceTo(activeSketch.drag.from) < 0.01) return; const d = pt.distanceTo(p) + bias * px; if (d < bd) { bd = d; best = p; kind = k; } };
+          tmp.forEach(p => see(p, 'end', 0));
+          const curves = new Map();
+          segs.forEach(s => {
+            if (s.c) { let l = curves.get(s.c); if (!l) curves.set(s.c, l = []); l.push(s); return; }
+            see(s.p1, 'end', 0); see(s.p2, 'end', 0);
+            see(s.p1.clone().add(s.p2).multiplyScalar(0.5), 'middle', 2);
           });
-        }
-
-        if (closestPt) { pt.copy(closestPt); activeSketch.isSnapped = true; return pt; }
-
-        // 2) Angle snap: constrain the line from the previous point to fixed angles.
-        //    Only while a segment is in progress, and only if no geometry snap won.
-        if (sketchSnap.angle && activeSketch.tempPoints && activeSketch.tempPoints.length) {
-          const a = activeSketch.tempPoints[activeSketch.tempPoints.length - 1];
-          const dx = pt.x - a.x, dy = pt.y - a.y;
-          const len = Math.hypot(dx, dy);
-          if (len > 0.01) {
-            const step = (sketchSnap.angleStep * Math.PI) / 180;
-            const ang = Math.round(Math.atan2(dy, dx) / step) * step;
-            pt.x = a.x + Math.cos(ang) * len;
-            pt.y = a.y + Math.sin(ang) * len;
-            activeSketch.isSnapped = true;
+          curves.forEach(l => {
+            const count = new Map(), key = p => p.x.toFixed(2) + ',' + p.y.toFixed(2);
+            l.forEach(s => [s.p1, s.p2].forEach(p => { const k = key(p), h = count.get(k); if (h) h.n++; else count.set(k, { n: 1, p }); }));
+            let ends = 0; count.forEach(h => { if (h.n === 1) { ends++; see(h.p, 'end', 0); } });
+            if (!ends && l.length > 7) { const c = new THREE.Vector2(); l.forEach(s => c.add(s.p1)); see(c.divideScalar(l.length), 'middle', 2); }   // centre of a circle
+          });
+          if (best) return take(best, kind);
+          if (!free) {
+            bd = reach * 0.6;
+            segs.forEach(s => {
+              const d = s.p2.clone().sub(s.p1), t = pt.clone().sub(s.p1).dot(d) / d.lengthSq(); if (t < 0 || t > 1) return;
+              const q = s.p1.clone().addScaledVector(d, t), dist = q.distanceTo(pt); if (dist < bd) { bd = dist; best = q; }
+            });
+            if (best) return take(best, 'line');
           }
         }
-
-        // 3) Grid snap: round to the nearest grid cell (applied last, so a point
-        //    snap or angle snap takes precedence when active).
-        if (sketchSnap.grid && !activeSketch.isSnapped) {
-          const g = sketchSnap.gridSize;
-          pt.x = Math.round(pt.x / g) * g;
-          pt.y = Math.round(pt.y / g) * g;
-          activeSketch.isSnapped = true;
+        if (!free && tmp.length && (activeSketch.tool === 'line' || activeSketch.tool === 'arc3')) {
+          const a = tmp[tmp.length - 1], dx = pt.x - a.x, dy = pt.y - a.y, len = Math.hypot(dx, dy);
+          if (len > 0.01) {
+            // Angle lock if it's on; otherwise a gentle pull to level and square.
+            const step = (sketchSnap.angle || shiftHeld ? sketchSnap.angleStep : 90) * Math.PI / 180, raw = Math.atan2(dy, dx), ang = Math.round(raw / step) * step;
+            if (sketchSnap.angle || shiftHeld || Math.abs(raw - ang) * len < 6 * px) {
+              const dir = new THREE.Vector2(Math.cos(ang), Math.sin(ang)); let l = len * Math.cos(raw - ang);
+              if (sketchSnap.grid) l = Math.round(l / sketchSnap.gridSize) * sketchSnap.gridSize || l;
+              activeSketch.guide = { from: a.clone(), dir };
+              return take(a.clone().addScaledVector(dir, l), 'angle');
+            }
+          }
         }
+        if (sketchSnap.grid) { const g = sketchSnap.gridSize; return take(new THREE.Vector2(Math.round(pt.x / g) * g, Math.round(pt.y / g) * g), 'grid'); }
         return pt;
       }
 
-      function onPointerDown(e) {
+      let _tap = null;                  // a finger that hasn't lifted yet
+      function onPointerDown(e, lifted) {
+        if (e.pointerType === 'touch' && !lifted) {
+          if (!e.isPrimary) { if (_tap) { _tap = null; if (currentMode === 'sketching') { activeSketch.drag = null; renderSegments(); } } return; }
+          const waits = (currentMode === 'sketching' && activeSketch.tool !== 'move') || currentMode === 'arm_plane' || activeTool === 'fillet';
+          if (waits) { _tap = { id: e.pointerId, x: e.clientX, y: e.clientY }; updateMouse(e); if (currentMode === 'sketching') handleSketchMove(); return; }
+        }
         if (e.button !== 0 || (transformControl && transformControl.axis !== null)) return;
         isMouseDown = true;
         updateMouse(e);
@@ -3314,7 +3881,7 @@
           // clicking empty space clears (unless holding shift, which keeps the set)
           if (!(multiSelectMode || e.shiftKey)) {
             clearSelection();
-            if (activeTool === 'fillet') { clearFilletHighlights(); filletState.edges = []; }
+            if (activeTool === 'fillet') resetFillet();
           }
         }
         updateStatus(); updateFloatingHUD();
@@ -3352,94 +3919,16 @@
         sculptBrush.ring.visible = true;
       }
 
-      function onPointerUp() {
+      function onPointerUp(e) {
+        if (_tap && e && e.pointerId === _tap.id) {
+          const slid = Math.hypot(e.clientX - _tap.x, e.clientY - _tap.y) > 14; _tap = null;
+          // when sketching, sliding is how you aim: the point lands where you let go
+          if (!slid || currentMode === 'sketching') onPointerDown(e, true);
+        }
+        if (currentMode === 'sketching') handleSketchUp();
         if (isMouseDown && currentMode === 'sculpt') { saveHistory(); }
         if (activeTool === 'paint') endPaintStroke();
         isMouseDown = false;
-      }
-
-      function onKeyDown(e) {
-        // The Paint studio has its own shortcuts; while it's on screen the 3D
-        // workspace should ignore keys entirely (otherwise Ctrl+Z would undo the
-        // 3D scene while the user is drawing).
-        const pApp = document.getElementById('paint-app');
-        if (pApp && pApp.style.display !== 'none') return;
-
-        // Ignore shortcuts while typing in a text/number field so values can be edited freely.
-        const t = e.target;
-        const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
-
-        // Escape resets an in-progress sketch, regardless of focus.
-        if (e.key === 'Escape' && currentMode === 'sketching') {
-          if (activeSketch.tool === 'spline' && activeSketch.tempPoints.length >= 2) {
-            sketchSnapshot();
-            let pts = new THREE.SplineCurve(activeSketch.tempPoints).getPoints(50);
-            for(let i=0; i<pts.length-1; i++) injectRawSegment(pts[i], pts[i+1]);
-            splitAllIntersections();
-          }
-          activeSketch.tempPoints = [];
-          activeSketch.arcStage = 0;
-          renderSegments();
-          hideDimOverlay();
-          banner("Sketch input reset.");
-          return;
-        }
-
-        // Escape clears the ruler tool's current measurement, regardless of focus.
-        if (e.key === 'Escape' && currentMode === 'measure') {
-          clearMeasure();
-          banner("Measurement cleared.");
-          return;
-        }
-
-        // While sketching, Ctrl+Z / Ctrl+Y (and Shift variants) undo/redo drawn
-        // elements — handled before the typing guard so it works even when the
-        // dimension box has focus.
-        if (currentMode === 'sketching' && (e.ctrlKey || e.metaKey)) {
-          const k = e.key.toLowerCase();
-          if (k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); sketchUndo(); return; }
-          if ((k === 'z' && e.shiftKey) || k === 'y' || k === 'r') { e.preventDefault(); e.stopPropagation(); sketchRedo(); return; }
-        }
-
-        if (typing) return;   // let inputs handle their own keys
-
-        // F frames the selection (or everything if nothing is selected) — a standard
-        // CAD shortcut for bringing lost geometry back into view.
-        if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          e.preventDefault();
-          frameObjects(selected.length ? selected : null);
-          return;
-        }
-
-        const mod = e.ctrlKey || e.metaKey;   // support ⌘ on macOS too
-
-        // Ctrl/Cmd shortcuts
-        if (mod) {
-          switch (e.key.toLowerCase()) {
-            case 'z':
-              e.preventDefault();
-              if (e.shiftKey) triggerRedo(); else triggerUndo();
-              return;
-            case 'y':
-              e.preventDefault(); triggerRedo(); return;
-            case 'r':
-              e.preventDefault(); triggerRedo(); return;   // Ctrl+R = redo (overrides page reload)
-            case 'c':
-              e.preventDefault(); copySelected(); return;
-            case 'x':
-              e.preventDefault(); cutSelected(); return;
-            case 'v':
-              e.preventDefault(); pasteClipboard(); return;
-            case 'd':
-              e.preventDefault(); duplicateSelected(); return;   // bonus: Ctrl+D duplicate
-          }
-          return;
-        }
-
-        // Plain keys
-        if (e.key === 'Delete' || e.key === 'Backspace') {
-          e.preventDefault(); deleteSelected(); return;
-        }
       }
 
       function setEmissive(obj, hex) {
@@ -3539,7 +4028,7 @@
 
       function refreshSelectionVisual() {
         objects.forEach(o => setEmissive(o, 0x000000));
-        selected.forEach(o => setEmissive(o, 0x0e3d44));
+        selected.forEach(o => setEmissive(o, 0x12100e));
 
         xrayClearAll();
         if (!xrayEnabled || !selected.length) return;
@@ -3555,7 +4044,7 @@
         // Stability: drop any objects that are no longer in the scene (deleted or
         // replaced by an operation) so a stale reference can't corrupt the pivot.
         selected = selected.filter(o => o && (o.parent === scene || o.parent === groupPivot));
-        if (activeTool === 'fillet') { transformControl.detach(); moveGizmoTarget = null; return; }
+        if (activeTool === 'fillet' || activeTool === 'pushpull') { transformControl.detach(); moveGizmoTarget = null; return; }   // arrows would catch the taps
         if (selected.length === 0) { transformControl.detach(); moveGizmoTarget = null; return; }
         if (selected.length === 1) { attachGizmoTarget(selected[0]); return; }
 
@@ -4005,7 +4494,7 @@
         return mesh;
       }
 
-      function executeAutoBoolean(operation) {
+      async function executeAutoBoolean(operation) {
         if (selected.length !== 1) return banner("⚠️ Select exactly 1 solid (or group) to use as the cutter.");
         if (selected[0].userData.isSketch) return banner("⚠️ Booleans work on solids — extrude the sketch first.");
         const cutterObj = selected[0];
@@ -4024,8 +4513,10 @@
 
         const triCount = (m) => (m.geometry.index ? m.geometry.index.count : m.geometry.attributes.position.count) / 3;
         let totalTris = cutterMeshes.reduce((s,m)=>s+triCount(m),0) + targetMeshes.reduce((s,t)=>s+triCount(t.mesh),0);
-        if (totalTris > 16000 && !window._boolHeavyOK) {
-          const proceed = confirm(`These shapes are detailed (${Math.round(totalTris/1000)}k triangles combined), so this cut may take a while and briefly freeze the screen.\n\nTip: for a cleaner, faster cut, use lower-resolution shapes where you can.\n\nContinue anyway?`);
+        // Only the slow solver needs a warning: closed solids take milliseconds.
+        const slow = totalTris > 16000 && !cutterMeshes.concat(targetMeshes.map(t => t.mesh)).every(m => window.CSGEngine.fromMesh(m).isFastReady);
+        if (slow && !window._boolHeavyOK) {
+          const proceed = await msAsk({ title: 'This cut may take a while', text: `These shapes are very detailed (${Math.round(totalTris/1000)}k triangles), so the app may pause while it works. Lower-resolution shapes cut faster.`, yes: 'Carry on' });
           if (!proceed) { banner("Boolean cancelled."); return; }
           window._boolHeavyOK = true;
         }
@@ -4033,6 +4524,7 @@
 
         setTimeout(() => {
           try {
+            xrayClearAll();        // or the see-through look would be baked into the result
             const CSG = window.CSGEngine;
             // Combine all cutter pieces into one CSG solid (handles grouped cutters).
             let bCut = CSG.fromMesh(cutterMeshes[0]);
@@ -4062,7 +4554,7 @@
                 if (operation === 'union') res = bT.union(bCut);
                 else if (operation === 'subtract') res = bT.subtract(bCut);   // target minus cutter
                 else if (operation === 'intersect') res = bT.intersect(bCut);
-                if (!res || !res.polygons.length) return;   // nothing left of this body
+                if (!res || !res.triangleCount) return;   // nothing left of this body
                 const outMesh = csgToRecenteredMesh(res, mesh.material.clone());
                 if (!outMesh.geometry.attributes.position.count) return;
                 // Cutting can leave loose pieces (e.g. a tube's core inside a block) —
@@ -4083,14 +4575,14 @@
 
             objects.forEach(o => setEmissive(o, 0x000000));
             created.forEach(m => { m.castShadow = true; m.receiveShadow = true; scene.add(m); objects.push(m); });
-            selected = [created[0]]; setEmissive(created[0], 0x0e3d44); attachGizmoTarget(created[0]);
+            selected = [created[0]]; setEmissive(created[0], 0x12100e); attachGizmoTarget(created[0]);
             transformControl.setSpace('world');
             saveHistory(); updateStatus(); updateFloatingHUD();
             const pieces = created.length;
             banner(`${operation === 'subtract' ? 'Cut' : operation === 'intersect' ? 'Intersect' : operation === 'split' ? 'Split' : 'Merge'} complete — ${pieces} piece${pieces>1?'s':''}.`);
           } catch(err) {
             console.error(err); banner("⚠️ CSG error — try nudging the objects so faces overlap cleanly.");
-          }
+          } finally { refreshSelectionVisual(); }
           updateStatus(); updateFloatingHUD();
         }, 30);
       }
@@ -4100,7 +4592,7 @@
         scene.remove(oldA); scene.remove(oldB);
         objects = objects.filter(o => o !== oldA && o !== oldB);
         scene.add(resMesh); objects.push(resMesh);
-        selected = [resMesh]; setEmissive(resMesh, 0x0e3d44); attachGizmoTarget(resMesh);
+        selected = [resMesh]; setEmissive(resMesh, 0x12100e); attachGizmoTarget(resMesh);
         transformControl.setSpace('world');
         saveHistory();
       }
@@ -4216,6 +4708,24 @@
         banner(sliceState.armed
           ? "Slice plane armed — drag to move it, or switch the gizmo to Rotate to angle the cut. Then Perform Slice."
           : "Slice disarmed.");
+      }
+
+      // Cut a closed solid. Returns { crossed, pieces } or null if it isn't one.
+      function sliceSolid(mesh, point, normal) {
+        const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+        const cut = window.CSGEngine.fromMesh(mesh).split(normal, point, mat && mat.color);
+        if (!cut) return null;
+        const painted = !!mesh.geometry.attributes.color, sides = [];
+        if (sliceState.keep !== 'negative') sides.push(cut.front);
+        if (sliceState.keep !== 'positive') sides.push(cut.back);
+        const pieces = sides.filter(s => s.triangleCount).map(s => {
+          const g = window.CSGEngine.toGeometry(s);
+          if (!painted) { if (mat.vertexColors) g.attributes.color.array.fill(1); else g.deleteAttribute('color'); }
+          const m = new THREE.Mesh(g, mat.clone());
+          recenterMeshTransform(m);
+          return m;
+        });
+        return { crossed: !!(cut.front.triangleCount && cut.back.triangleCount), pieces };
       }
 
       // Split one triangle by a plane; append resulting tris to pos/neg arrays and
@@ -4403,25 +4913,29 @@
       }
 
       // ══ Moulds ══════════════════════════════════════════════════════════════
-      // Two ways to turn a model into something you can cast copies from. Both work
+      // Three ways to turn a model into something you can cast copies from. All work
       // in the app's Z-up world (Z is height, the build plate is the XY plane). The
       // builders these replace assumed Y was up, so their "pour funnel on top" came
       // out of the model's side and the casting box's "floor" was a side wall.
       //
       //  • Print-and-pour mould (buildPourMould): a printed block with the model's
-      //    shape left as a HOLLOW inside it, a pour funnel and an air vent running
-      //    from the top of the block down into the hollow, split in two with
-      //    alignment pegs. Clamp the halves together and pour resin, plaster, wax…
-      //    straight into the printed plastic.
+      //    shape left as a hollow. _mPlan turns the model so it lifts straight out:
+      //    a base plus a flat lid if it has a suitable flat side, otherwise two
+      //    halves meeting at the widest part. The top piece has the funnel and vents.
       //
-      //  • Silicone mould box (buildSiliconeBox): an open-top box, plus a lid that
+      //  • Silicone mould, open (buildSiliconeTray) for parts with a flat side, or
+      //    closed (buildSiliconeBox): an open-top box, plus a lid that
       //    holds the model suspended inside the box by its pour funnel, leaving an
       //    even gap all round — underneath too — to fill with silicone through the
       //    lid's pour hole. Once cured, lift the lid away (the funnel leaves a pour
       //    channel in the rubber), take the block out, cut it open to free the model,
       //    and cast copies in the rubber.
       //
-      // Both lay their parts out ready to print: on the plate, in the orientation
+      //  • Open tray mould (buildTrayMould): one block with the model's shape sunk
+      //    into its top, flat side open, repeated in a grid if you like. For
+      //    flat-backed things — soap, chocolate, candles, badges, tiles.
+      //
+      // All lay their parts out ready to print: on the plate, in the orientation
       // that needs no supports for the mould itself.
 
       // A solid box spanning the given world-space bounds.
@@ -4460,79 +4974,175 @@
         g.computeBoundingBox();
         return g;
       };
-      // Where the pour funnel should meet the model: its highest point, preferring
-      // the one nearest the middle when the top is flat or level — so the funnel
-      // lands on material rather than dropping through a hole (a ring, a handle).
-      function _mTopPoint(geo, near) {
-        const p = geo.attributes.position, bb = geo.boundingBox;
-        const tol = Math.max(0.3, (bb.max.z - bb.min.z) * 0.02);
-        let best = null, bestD = Infinity;
-        for (let i = 0; i < p.count; i++) {
-          const z = p.getZ(i);
-          if (z < bb.max.z - tol) continue;
-          const x = p.getX(i), y = p.getY(i);
-          const d = Math.hypot(x - near.x, y - near.y);
-          if (d < bestD) { bestD = d; best = { x, y, z }; }
-        }
-        return best;
+      // ── Working out how a part comes out of its mould ─────────────────────
+      // A copy of the mesh turned by q, for building in "mould space": Z is the
+      // direction the two parts pull apart, and up when casting.
+      function _mTurned(mesh, q) {
+        mesh.updateMatrixWorld(true);
+        const m = new THREE.Mesh(mesh.geometry, mesh.material);
+        m.matrixAutoUpdate = false;
+        m.matrix.makeRotationFromQuaternion(q).multiply(mesh.matrixWorld);
+        m.updateMatrixWorld(true);
+        return m;
       }
-      // Highest point of the model at least `r` away (in plan) from (x, y) — where
-      // air collects that the pour funnel can't release, so that's where the vent goes.
-      function _mHighestAway(geo, x, y, r) {
-        const p = geo.attributes.position;
-        let best = null;
-        for (let i = 0; i < p.count; i++) {
-          const px = p.getX(i), py = p.getY(i);
-          if (Math.hypot(px - x, py - y) < r) continue;
-          const z = p.getZ(i);
-          if (!best || z > best.z) best = { x: px, y: py, z };
+      // Directions worth trying: the three axes, then square to the biggest flat faces.
+      function _mDirections(P) {
+        const bins = new Map(), a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+        for (let i = 0; i < P.length; i += 9) {
+          a.set(P[i], P[i + 1], P[i + 2]); b.set(P[i + 3], P[i + 4], P[i + 5]).sub(a); c.set(P[i + 6], P[i + 7], P[i + 8]).sub(a);
+          b.cross(c); const L = b.length(); if (L < 1e-9) continue;
+          const k = [b.x, b.y, b.z].map(v => Math.round(v / L * 100)).join();
+          const e = bins.get(k); if (e) e.add(b); else bins.set(k, b.clone());
         }
-        return best;
+        const dirs = [new THREE.Vector3(0, 0, 1), new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0)];
+        [...bins.values()].sort((p, q) => q.lengthSq() - p.lengthSq()).slice(0, 8).forEach(n => { n.normalize(); if (!dirs.some(d => Math.abs(d.dot(n)) > 0.9995)) dirs.push(n); });
+        return dirs;
       }
-      // How deep the funnel's foot must sink below the top point, and how wide it
-      // can be there. On a pointed or domed top the model is only a pin-prick wide
-      // just under its highest point, so a shallow funnel meets it through a pin-hole:
-      // the casting can't fill, and a pattern hung from the funnel snaps off. Sink
-      // until the model (near the top point) is wide enough for the foot, and never
-      // make the foot wider than the model there, so the sprue stub stays small.
-      function _mFunnelFoot(geo, top, rWant, maxDepth) {
-        const p = geo.attributes.position;
-        const reach = rWant * 3;
-        const need = Math.min(rWant, 2.5);
-        const widthTo = (d) => {
-          let w = 0;
-          for (let i = 0; i < p.count; i++) {
-            const z = p.getZ(i);
-            if (z < top.z - d) continue;
-            const h = Math.hypot(p.getX(i) - top.x, p.getY(i) - top.y);
-            if (h <= reach && h > w) w = h;
+      // Try every seam height along d. "Undercut" is surface that would hook the
+      // casting: facing up below the seam, or down above it.
+      function _mTryDirection(P, d) {
+        const T = [], step = 9 * Math.max(1, Math.floor(P.length / 9 / 40000));
+        let lo = Infinity, hi = -Infinity, all = 0, sides = 0, plan = 0;
+        for (let i = 0; i < P.length; i += 9) for (let k = 0; k < 9; k += 3) { const z = P[i + k] * d.x + P[i + k + 1] * d.y + P[i + k + 2] * d.z; if (z < lo) lo = z; if (z > hi) hi = z; }
+        for (let i = 0; i < P.length; i += step) {
+          const ux = P[i + 3] - P[i], uy = P[i + 4] - P[i + 1], uz = P[i + 5] - P[i + 2], vx = P[i + 6] - P[i], vy = P[i + 7] - P[i + 1], vz = P[i + 8] - P[i + 2];
+          const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, area = Math.hypot(nx, ny, nz) / 2; if (area < 1e-9) continue;
+          const s = (nx * d.x + ny * d.y + nz * d.z) / 2;
+          all += area; if (Math.abs(s) < area * 0.02) { sides += area; continue; }
+          const z = [0, 3, 6].map(k => P[i + k] * d.x + P[i + k + 1] * d.y + P[i + k + 2] * d.z);
+          T.push([Math.min(...z), Math.max(...z), s]); plan += Math.abs(s);
+        }
+        const H = hi - lo, eps = Math.max(1e-3, H * 0.002), levels = [];
+        for (let i = 0; i <= 40; i++) levels.push(lo + H * i / 40);
+        const flats = new Map(); T.forEach(t => { if (t[1] - t[0] < eps) { const k = Math.round(t[0] / eps); flats.set(k, (flats.get(k) || 0) + Math.abs(t[2])); } });
+        [...flats].sort((p, q) => q[1] - p[1]).slice(0, 10).forEach(([k]) => levels.push(Math.min(hi, Math.max(lo, k * eps))));
+        const openAt = (z, sign) => T.reduce((n, t) => n + (t[2] * sign > 0 && Math.abs(t[0] - z) < eps && Math.abs(t[1] - z) < eps ? Math.abs(t[2]) : 0), 0);
+        const open = { lo: openAt(lo, -1), hi: openAt(hi, 1) };
+        const out = levels.sort((p, q) => p - q).map(h => {
+          let u = 0;
+          for (const [z0, z1, s] of T) {
+            const span = Math.max(z1 - z0, 1e-9);
+            u += s > 0 ? s * Math.min(1, Math.max(0, (h - eps - z0) / span)) : -s * Math.min(1, Math.max(0, (z1 - h - eps) / span));
           }
-          return w;
-        };
-        let d = Math.min(1.5, maxDepth), w = widthTo(d);
-        for (const step of [2.5, 4, 6, 8, 11, 15, 20, 26]) {
-          if (w >= need || step > maxDepth) break;
-          d = step; w = widthTo(d);
-        }
-        if (w < need && maxDepth > d) { d = maxDepth; w = widthTo(d); }
-        return { depth: d, r: Math.max(1, Math.min(rWant, w * 0.9)) };
+          u /= plan || 1;
+          const end = h - lo < eps ? 'lo' : hi - h < eps ? 'hi' : null;
+          return { h, under: u < 0.004 ? 0 : u, end: end && open[end] > plan * 0.03 ? end : null, open: end ? open[end] : 0 };
+        });
+        return { lo, hi, H, plan, sides: sides / (all || 1), levels: out };
+      }
+      // Pick the direction and seam. want: 'any', or 'open' for one flat open side.
+      // axis: 'auto' or 'x' | 'y' | 'z'. Returns null if nothing suits.
+      function _mPlan(mesh, axis, want) {
+        const P = window.CSGEngine.fromMesh(mesh).soup().P;
+        const dirs = { x: [new THREE.Vector3(1, 0, 0)], y: [new THREE.Vector3(0, 1, 0)], z: [new THREE.Vector3(0, 0, 1)] }[axis] || _mDirections(P);
+        let best = null;
+        dirs.forEach((d, di) => {
+          const t = _mTryDirection(P, d);
+          if (!(t.H > 1e-6)) return;
+          let run = [];
+          const offer = (l, cost) => { if (!best || cost < best.cost - 1e-6) best = { cost, d: d.clone(), h: l.h, end: l.end, under: l.under, sides: t.sides, lo: t.lo, hi: t.hi }; };
+          t.levels.forEach((l, i) => {
+            if (want === 'open' && !l.end) return;
+            const deep = (l.end ? t.H : Math.max(l.h - t.lo, t.hi - l.h)) / Math.sqrt(Math.max(1e-6, l.end ? l.open : t.plan / 2));
+            const cost = l.under * 100 + (l.end ? 0 : 1.5) + deep * 0.5 + Math.max(0, deep - 1.5) * 1.5 + (di ? 0.3 : 0) + (l.end === 'hi' ? 0.02 : 0);
+            // a run of equally good seams: use the middle one
+            if (!l.end) {
+              if (run.length && Math.abs(run[0].l.under - l.under) < 1e-6) run.push({ l, cost }); else run = [{ l, cost }];
+              const mid = run[run.length >> 1]; offer(mid.l, mid.cost);
+              if (best.d.equals(d) && !best.end && Math.abs(best.under - l.under) < 1e-6) { best.h = mid.l.h; }
+            } else offer(l, cost);
+          });
+        });
+        if (!best) return null;
+        const up = best.d.clone();
+        // The open side goes on top, where the lid and the pour hole are.
+        if (best.end === 'lo') { up.negate(); best.h = -best.h; }
+        else if (!best.end && (up.z < -1e-6)) { up.negate(); best.h = -best.h; }
+        const Z = new THREE.Vector3(0, 0, 1);
+        best.q = up.z < -0.999999 ? new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI) : new THREE.Quaternion().setFromUnitVectors(up, Z);
+        best.flat = !!best.end;
+        return best;
       }
 
-      const _mVolume = (csg) => {
-        const p = window.CSGEngine.toGeometry(csg).attributes.position;
-        if (!p || p.count < 12) return 0;
-        let v = 0;
-        const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
-        for (let i = 0; i < p.count; i += 3) {
-          a.fromBufferAttribute(p, i); b.fromBufferAttribute(p, i + 1); c.fromBufferAttribute(p, i + 2);
-          v += a.dot(b.cross(c)) / 6;
+      // ── Where to pour, and where air gets trapped ─────────────────────────
+      // A height map of the model seen from above, on a fine grid.
+      function _mHeights(P, bb) {
+        const s = Math.max(bb.max.x - bb.min.x, bb.max.y - bb.min.y) / 90, nx = Math.ceil((bb.max.x - bb.min.x) / s) + 2, ny = Math.ceil((bb.max.y - bb.min.y) / s) + 2;
+        const x0 = bb.min.x - s, y0 = bb.min.y - s, H = new Float32Array(nx * ny).fill(-Infinity);
+        for (let i = 0; i < P.length; i += 9) {
+          const ax = P[i], ay = P[i + 1], az = P[i + 2], bx = P[i + 3], by = P[i + 4], bz = P[i + 5], cx = P[i + 6], cy = P[i + 7], cz = P[i + 8];
+          const D = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax); if (Math.abs(D) < 1e-10) continue;
+          const i0 = Math.max(0, Math.floor((Math.min(ax, bx, cx) - x0) / s - 0.5)), i1 = Math.min(nx - 1, Math.ceil((Math.max(ax, bx, cx) - x0) / s));
+          const j0 = Math.max(0, Math.floor((Math.min(ay, by, cy) - y0) / s - 0.5)), j1 = Math.min(ny - 1, Math.ceil((Math.max(ay, by, cy) - y0) / s));
+          for (let j = j0; j <= j1; j++) for (let k = i0; k <= i1; k++) {
+            const x = x0 + (k + 0.5) * s, y = y0 + (j + 0.5) * s;
+            const v = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / D, w = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / D;
+            if (v < -1e-6 || w < -1e-6 || v + w > 1 + 1e-6) continue;
+            const z = az + v * (bz - az) + w * (cz - az), o = j * nx + k; if (z > H[o]) H[o] = z;
+          }
         }
-        return Math.abs(v);
-      };
-      const _mTris = (csg) => window.CSGEngine.toGeometry(csg).attributes.position.count / 3;
+        return { s, nx, ny, H, x: (o) => x0 + (o % nx + 0.5) * s, y: (o) => y0 + (Math.floor(o / nx) + 0.5) * s };
+      }
+      // For each cell at or above `level`: how far to the nearest one that isn't.
+      function _mRoom(m, level) {
+        const { nx, ny, H, s } = m, D = new Float32Array(nx * ny);
+        for (let i = 0; i < D.length; i++) D[i] = H[i] >= level ? 1e6 : 0;
+        const see = (i, j, w) => { if (D[j] + w < D[i]) D[i] = D[j] + w; }, q = Math.SQRT2;
+        for (let j = 1; j < ny - 1; j++) for (let k = 1; k < nx - 1; k++) { const i = j * nx + k; see(i, i - 1, 1); see(i, i - nx, 1); see(i, i - nx - 1, q); see(i, i - nx + 1, q); }
+        for (let j = ny - 2; j > 0; j--) for (let k = nx - 2; k > 0; k--) { const i = j * nx + k; see(i, i + 1, 1); see(i, i + nx, 1); see(i, i + nx + 1, q); see(i, i + nx - 1, q); }
+        for (let i = 0; i < D.length; i++) D[i] = Math.max(0, (D[i] - 0.7) * s);
+        return D;
+      }
+      // The funnel goes as high as it can while its whole foot still lands on the
+      // model, as near the middle as possible. Returns { x, y, z (foot), r }.
+      function _mPourSpot(m, bb, want, least) {
+        const H = bb.max.z - bb.min.z, need = Math.min(want, 2), tol = Math.max(0.1, H * 0.01), cx = (bb.min.x + bb.max.x) / 2, cy = (bb.min.y + bb.max.y) / 2;
+        let best = null;
+        for (const drop of [tol, 0.5, 1, 1.5, 2.5, 4, 6, 8, 11, 15, 20, 26, 35]) {
+          if (drop > tol && drop > H * 0.5) break;
+          const D = _mRoom(m, bb.max.z - drop); let o = -1, sc = -Infinity;
+          for (let i = 0; i < D.length; i++) if (D[i] > 0) { const v = Math.min(D[i], want * 1.2) - 0.01 * Math.hypot(m.x(i) - cx, m.y(i) - cy); if (v > sc) { sc = v; o = i; } }
+          if (o >= 0 && (!best || D[o] > best.room)) best = { x: m.x(o), y: m.y(o), room: D[o], drop };
+          if (best && best.room >= need) break;
+        }
+        if (!best) best = { x: cx, y: cy, room: want, drop: H * 0.3 };
+        return { x: best.x, y: best.y, z: bb.max.z - best.drop - Math.min(0.8, H * 0.25), r: Math.max(least, Math.min(want, best.room * 0.9)) };
+      }
+      // Air gathers at every high spot the funnel doesn't reach. One vent for each.
+      function _mVentSpots(m, bb, pour, clear, r) {
+        const { nx, ny, H } = m, tol = Math.max(0.12, (bb.max.z - bb.min.z) * 0.01), rise = Math.max(0.5, (bb.max.z - bb.min.z) * 0.03);
+        const order = []; for (let i = 0; i < H.length; i++) if (H[i] > -Infinity) order.push(i);
+        order.sort((a, b) => H[b] - H[a]);
+        const root = new Int32Array(H.length).fill(-1), find = (i) => { while (root[i] !== i) i = root[i] = root[root[i]]; return i; }, peaks = [];
+        order.forEach(i => {
+          root[i] = i; const k = i % nx, j = (i - k) / nx;
+          for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) {
+            const x = k + a, y = j + b; if ((!a && !b) || x < 0 || y < 0 || x >= nx || y >= ny) continue;
+            const n = y * nx + x; if (root[n] < 0) continue;
+            const p = find(n), q = find(i); if (p === q) continue;
+            const hiP = H[p] >= H[q] ? p : q, loP = hiP === p ? q : p;
+            if (H[loP] - H[i] > rise) peaks.push(loP);
+            root[loP] = hiP;
+          }
+        });
+        order.forEach(i => { if (find(i) === i) peaks.push(i); });
+        const out = [];
+        peaks.sort((a, b) => H[b] - H[a]).forEach(p => {
+          if (out.length >= 4) return;
+          const D = _mRoom(m, H[p] - tol), seen = new Set([p]), st = [p]; let best = null, sc = -Infinity;
+          while (st.length) {
+            const i = st.pop(), x = m.x(i), y = m.y(i), far = Math.hypot(x - pour.x, y - pour.y);
+            if (far >= clear && out.every(v => Math.hypot(v.x - x, v.y - y) > r * 4)) { const v = Math.min(D[i], r + 0.4) * 50 + far; if (v > sc) { sc = v; best = { x, y, z: H[i] }; } }
+            [i - 1, i + 1, i - nx, i + nx].forEach(n => { if (n >= 0 && n < H.length && !seen.has(n) && H[n] >= H[p] - tol) { seen.add(n); st.push(n); } });
+          }
+          if (best) out.push(best);
+        });
+        return out;
+      }
+
       // Try a CSG step; keep the result only if it didn't collapse.
       const _mTry = (base, fn) => {
-        try { const r = fn(base); return (r && r.polygons.length > 12) ? r : base; } catch (e) { return base; }
+        try { const r = fn(base); return (r && r.triangleCount > 12) ? r : base; } catch (e) { return base; }
       };
 
       // The BSP boolean engine is numerically fragile: whether it survives depends
@@ -4549,102 +5159,74 @@
       }
 
       // ── Print-and-pour mould ──────────────────────────────────────────────
-      // o: { wall, sprue, vent, split: 'x' | 'y' | 'z', pegR, pegLenMul, pegClear }
-      function buildPourMould(mesh, o) {
-        const CSG = window.CSGEngine;
-        const geo = _mWorldGeo(mesh);
-        const bb = geo.boundingBox;
-        const size = bb.getSize(new THREE.Vector3()), ctr = bb.getCenter(new THREE.Vector3());
+      // Built in mould space (see _mPlan). If one side of the part is flat, the
+      // whole hollow goes in the base and the other piece is a plain flat lid;
+      // otherwise the seam goes round the widest part of the model.
+      // o: { wall, sprue, vent, pegR, pegLenMul, pegClear }
+      function buildPourMould(src, plan, o) {
+        const CSG = window.CSGEngine, mesh = _mTurned(src, plan.q), model = CSG.fromMesh(mesh);
+        const P = model.soup().P, bb = new THREE.Box3().setFromArray(P), size = bb.getSize(new THREE.Vector3()), w = o.wall;
         if (!(size.x > 0 && size.y > 0 && size.z > 0)) throw new Error('that object has no volume to cast.');
+        const seam = plan.flat ? bb.max.z : plan.h, topZ = bb.max.z + w;
+        const X0 = bb.min.x - w, X1 = bb.max.x + w, Y0 = bb.min.y - w, Y1 = bb.max.y + w, Z0 = bb.min.z - w;
 
-        const w = o.wall;
-        const B = { min: [bb.min.x - w, bb.min.y - w, bb.min.z - w], max: [bb.max.x + w, bb.max.y + w, bb.max.z + w] };
-        // Everything that has to be hollowed out — the model, the pour funnel and the
-        // air vent — is merged into ONE cutter first, and the halves are built from
-        // plain boxes (with their pegs and sockets) before the cutter is subtracted.
-        // That is two heavy booleans against a dense model instead of a dozen, which
-        // is the difference between a couple of seconds and most of a minute.
-        let cutter = CSG.fromMesh(mesh);
-
-        // Pour funnel: from the model's top point straight up through the block's
-        // top face, narrow at the model and flaring at the opening. Its foot sinks a
-        // little below the top point so it is guaranteed to break into the hollow.
-        const top = _mTopPoint(geo, ctr) || { x: ctr.x, y: ctr.y, z: bb.max.z };
-        const foot = Math.min(size.x, size.y);
-        const ff = _mFunnelFoot(geo, top, Math.max(0.8, Math.min(o.sprue, foot * 0.4)), size.z * 0.4);
-        const rBot = ff.r;
-        const roomTop = Math.min(B.max[0] - top.x, top.x - B.min[0], B.max[1] - top.y, top.y - B.min[1]) - 1.5;
-        const rTop = Math.max(rBot * 1.2, Math.min(Math.max(rBot, o.sprue) * 1.7, roomTop));
-        const funnel = CSG.fromMesh(_mCone(top.x, top.y, top.z - ff.depth, B.max[2] + 1, rBot, rTop));
-        const withFunnel = _mTry(cutter, c => c.union(funnel));
-        if (withFunnel === cutter) throw new Error('the pour funnel could not be joined to the model.');
-        cutter = withFunnel;
-
-        // Air vent: a thin riser from the highest point away from the funnel, so air
-        // trapped there escapes instead of leaving a bubble in the casting.
-        let vented = false;
+        // Pour funnel, straight up through the top piece and widening all the way, so
+        // the set funnel always pulls out with the lid.
+        const map = _mHeights(P, bb), pour = _mPourSpot(map, bb, Math.max(0.8, Math.min(o.sprue, Math.min(size.x, size.y) * 0.22)), 0.8);
+        const room = Math.min(X1 - pour.x, pour.x - X0, Y1 - pour.y, pour.y - Y0) - 2;
+        const rTop = Math.max(pour.r * 1.15, Math.min(pour.r * 1.5, room));
+        const ways = [CSG.fromMesh(_mCone(pour.x, pour.y, pour.z, topZ + 1, pour.r, rTop, 48))];
+        let vents = 0;
         if (o.vent) {
-          const vr = Math.max(0.8, Math.min(1.5, rBot * 0.35));
-          const v = _mHighestAway(geo, top.x, top.y, rTop + vr + 2);
-          if (v && v.z > bb.min.z + size.z * 0.25) {
-            const before = cutter;
-            cutter = _mTry(cutter, c => c.union(CSG.fromMesh(_mCone(v.x, v.y, v.z - Math.min(1, size.z * 0.2), B.max[2] + 1, vr, vr, 12))));
-            vented = cutter !== before;
-          }
+          const vr = Math.max(0.8, Math.min(1.25, pour.r * 0.35));
+          _mVentSpots(map, bb, pour, rTop + vr + 0.9, vr).forEach(v => {
+            ways.push(CSG.fromMesh(_mCone(v.x, v.y, v.z - Math.min(0.8, size.z * 0.2), topZ + 1, vr, vr * 1.25, 20))); vents++;
+          });
         }
+        const channels = CSG.combine(ways);
 
-        // The two half-blocks, split through the middle of the model.
-        const ax = o.split, ai = 'xyz'.indexOf(ax);
-        const plane = [ctr.x, ctr.y, ctr.z][ai];
-        const halfBox = (side) => {
-          const mn = B.min.slice(), mx = B.max.slice();
-          if (side < 0) mx[ai] = plane; else mn[ai] = plane;
-          return CSG.fromMesh(_mBox(mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]));
-        };
-        let halfA = halfBox(-1);   // negative side — carries the pegs
-        let halfB = halfBox(+1);   // positive side — carries the sockets
+        // With a flat lid the base stops a hair short, so the hollow always breaks through.
+        let base = CSG.fromMesh(_mBox(X0, Y0, Z0, X1, Y1, plan.flat ? seam - 0.02 : seam));
+        let top = CSG.fromMesh(_mBox(X0, Y0, seam, X1, Y1, topZ));
 
-        // Alignment pegs at the four corners of the wall ring on the parting plane —
-        // outside the model's bounds on both of the other axes, so they always sit in
-        // solid wall and never break into the hollow, the funnel or the vent. Each
-        // starts half a millimetre inside half A so it fuses with it rather than
-        // merely touching its face.
-        const others = [0, 1, 2].filter(i => i !== ai);
-        const bmin = [bb.min.x, bb.min.y, bb.min.z], bmax = [bb.max.x, bb.max.y, bb.max.z];
-        const pegR = Math.min(o.pegR, (w / 2) / 1.3);
-        let pegsAdded = 0, pegNote = '';
-        if (pegR < 0.8) {
-          pegNote = 'the wall is too thin for alignment pegs — raise Wall thickness';
-        } else {
-          const pegLen = Math.min(pegR * o.pegLenMul, size.getComponent(ai) / 2 + w - 1);
-          [-1, 1].forEach(su => [-1, 1].forEach(sv => {
-            const p = [0, 0, 0];
-            p[ai] = plane - 0.5;
-            p[others[0]] = su < 0 ? bmin[others[0]] - w / 2 : bmax[others[0]] + w / 2;
-            p[others[1]] = sv < 0 ? bmin[others[1]] - w / 2 : bmax[others[1]] + w / 2;
-            const at = new THREE.Vector3(p[0], p[1], p[2]);
-            try {
-              const grown = halfA.union(CSG.fromMesh(_mPeg(ax, at, pegR, pegLen + 0.5)));
-              const cut = halfB.subtract(CSG.fromMesh(_mPeg(ax, at, pegR + o.pegClear, pegLen + 0.5 + o.pegClear)));
-              // Only accept a peg together with its socket, so one never jams the other.
-              if (grown.polygons.length > 6 && cut.polygons.length > 6) { halfA = grown; halfB = cut; pegsAdded++; }
-            } catch (e) { /* skip this peg */ }
-          }));
-          if (!pegsAdded) pegNote = 'the alignment pegs could not be added';
-        }
+        // Pegs in the corners of the wall, clear of the hollow. One is set in from its
+        // corner so the pieces only go together the right way round.
+        const pegR = Math.min(o.pegR, w / 2 / 1.3); let pegs = 0, pegNote = '';
+        const pegLen = Math.min(pegR * o.pegLenMul, topZ - seam - 1.5);
+        if (pegR < 0.8 || pegLen < 1) pegNote = 'the wall is too thin for them: raise Wall thickness';
+        else [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, sy], i) => {
+          const shift = i === 3 ? Math.min(pegR * 3, size.x * 0.3) : 0;
+          const at = new THREE.Vector3(sx < 0 ? bb.min.x - w / 2 : bb.max.x + w / 2 - shift, sy < 0 ? bb.min.y - w / 2 : bb.max.y + w / 2, seam - 0.5);
+          try {
+            const grown = base.union(CSG.fromMesh(_mPeg('z', at, pegR, pegLen + 0.5))), cut = top.subtract(CSG.fromMesh(_mPeg('z', at, pegR + o.pegClear, pegLen + 0.5 + Math.max(0.3, o.pegClear))));
+            if (grown.triangleCount > 6 && cut.triangleCount > 6) { base = grown; top = cut; pegs++; }     // a peg and its socket, or neither
+          } catch (e) { pegNote = 'they could not be added'; }
+        });
+        // Two slots in the seam for a screwdriver, to get the pieces apart again.
+        const sd = Math.min(4, w * 0.45), sw = Math.min(12, size.y * 0.5), sh = Math.min(2, (seam - Z0) * 0.3), my = (Y0 + Y1) / 2;
+        [[X0 - 1, X0 + sd], [X1 - sd, X1 + 1]].forEach(([a, b]) => { base = _mTry(base, c => c.subtract(CSG.fromMesh(_mBox(a, my - sw / 2, seam - sh, b, my + sw / 2, seam + 1)))); });
 
-        halfA = halfA.subtract(cutter);
-        halfB = halfB.subtract(cutter);
+        const solidBase = base.volume(), solidTop = top.volume();
+        base = base.subtract(model);
+        if (!plan.flat) { base = _mTry(base, c => c.subtract(channels)); top = top.subtract(model); }
+        top = top.subtract(channels);
+        if (base.triangleCount < 24 || top.triangleCount < 24 || base.volume() > solidBase * 0.999 || top.volume() > solidTop * 0.9999 || base.volume() < solidBase * 0.05 || top.volume() < solidTop * 0.05)
+          throw new Error('the hollow did not form. Try a slightly different wall thickness.');
+        return { base, top, flat: plan.flat, pegs, pegNote, vents, castVolume: model.volume() };
+      }
 
-        // Sanity: both halves must be real and the hollow must actually be there.
-        const blockVol = (B.max[0] - B.min[0]) * (B.max[1] - B.min[1]) * (B.max[2] - B.min[2]);
-        const vA = _mVolume(halfA), vB = _mVolume(halfB);
-        if (vA < blockVol * 0.05 || vB < blockVol * 0.05 || _mTris(halfA) < 24 || _mTris(halfB) < 24) {
-          throw new Error('this shape defeated the boolean solver — try nudging Wall thickness by a millimetre or two, or another split direction.');
-        }
-        if (vA + vB > blockVol * 0.995) throw new Error('the hollow did not form — try a slightly different wall thickness or funnel size.');
-        geo.dispose();
-        return { csgA: halfA, csgB: halfB, axis: ax, pegs: pegsAdded, pegNote, vented };
+      // ── Silicone mould, open style ────────────────────────────────────────
+      // For parts with a flat side: the part stands on the floor of an open box, all
+      // one print with no supports. Pour silicone over it, then peel the block out.
+      function buildSiliconeTray(src, plan, o) {
+        const CSG = window.CSGEngine, flip = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+        const model = CSG.fromMesh(_mTurned(src, flip.multiply(plan.q))), bb = new THREE.Box3().setFromArray(model.soup().P), g = o.gap, t = o.wall;
+        const box = CSG.fromMesh(_mBox(bb.min.x - g - t, bb.min.y - g - t, bb.min.z - o.floor, bb.max.x + g + t, bb.max.y + g + t, bb.max.z + g))
+          .subtract(CSG.fromMesh(_mBox(bb.min.x - g, bb.min.y - g, bb.min.z + 0.03, bb.max.x + g, bb.max.y + g, bb.max.z + g + 5)));
+        const out = box.union(model);
+        if (box.triangleCount < 24 || out.volume() < box.volume() + model.volume() * 0.5) throw new Error('the box did not form. Try a slightly different wall thickness.');
+        const inside = (bb.max.x - bb.min.x + 2 * g) * (bb.max.y - bb.min.y + 2 * g) * (bb.max.z - bb.min.z + g);
+        return { box: out, silicone: inside - model.volume(), castVolume: model.volume() };
       }
 
       // ── Silicone mould box ────────────────────────────────────────────────
@@ -4653,7 +5235,7 @@
         const CSG = window.CSGEngine;
         const geo = _mWorldGeo(mesh);
         const bb = geo.boundingBox;
-        const size = bb.getSize(new THREE.Vector3()), ctr = bb.getCenter(new THREE.Vector3());
+        const size = bb.getSize(new THREE.Vector3());
         if (!(size.x > 0 && size.y > 0 && size.z > 0)) throw new Error('that object has no volume to cast.');
 
         // Inside of the box = the block of silicone: the model plus the gap on
@@ -4678,13 +5260,10 @@
         // Pour funnel: from the model's top point up into the lid. This is what holds
         // the model up, and once the silicone cures it leaves the channel you pour
         // the final casting through.
-        const top = _mTopPoint(geo, ctr) || { x: ctr.x, y: ctr.y, z: bb.max.z };
-        const foot = Math.min(size.x, size.y);
-        const ff = _mFunnelFoot(geo, top, Math.max(1.2, Math.min(o.sprue, foot * 0.4)), size.z * 0.4);
-        const rBot = Math.max(1.2, ff.r);
+        const spot = _mPourSpot(_mHeights(CSG.fromMesh(mesh).soup().P, bb), bb, Math.max(1.2, Math.min(o.sprue, Math.min(size.x, size.y) * 0.3)), 1.2);
+        const top = spot, rBot = spot.r;
         const roomTop = Math.min(I.x1 - top.x, top.x - I.x0, I.y1 - top.y, top.y - I.y0) - c - rimW - 1;
-        const rTop = Math.max(rBot, Math.min(Math.max(rBot, o.sprue) * 1.7, roomTop));
-        const bite = ff.depth;
+        const rTop = Math.max(rBot, Math.min(rBot * 1.7, roomTop));
 
         // Pour and vent holes through the lid, in the corners furthest from the
         // funnel so silicone runs down the gap beside the model rather than onto it.
@@ -4702,7 +5281,7 @@
         if (pourHole) lid = _mTry(lid, l => l.subtract(CSG.fromMesh(pourHole)));
         if (ventHole) lid = _mTry(lid, l => l.subtract(CSG.fromMesh(ventHole)));
 
-        const funnel = _mCone(top.x, top.y, top.z - bite, I.z1 + Math.min(1, o.lid * 0.5), rBot, rTop);
+        const funnel = _mCone(top.x, top.y, top.z, I.z1 + Math.min(1, o.lid * 0.5), rBot, rTop);
         let assembly = _mTry(lid, l => l.union(CSG.fromMesh(funnel)));
         const withFunnel = assembly !== lid;
         const withModel = _mTry(assembly, a => a.union(CSG.fromMesh(mesh)));
@@ -4710,9 +5289,53 @@
           throw new Error('the model could not be joined to its pour funnel — try a slightly different funnel size.');
         }
         assembly = withModel;
-        if (_mTris(box) < 24) throw new Error('the box did not form — try a slightly different wall thickness.');
+        if (box.triangleCount < 24) throw new Error('the box did not form — try a slightly different wall thickness.');
         geo.dispose();
         return { box, lid: assembly, holes: !!pourHole };
+      }
+
+      // ── Open tray mould ───────────────────────────────────────────────────
+      // o: { wall, floor, cols, rows }
+      // Built upside down: the model's flat underside becomes the opening, and the
+      // finished block is turned over when it's laid out on the plate.
+      function buildTrayMould(mesh, o) {
+        const CSG = window.CSGEngine;
+        const geo = _mWorldGeo(mesh), bb = geo.boundingBox;
+        const size = bb.getSize(new THREE.Vector3());
+        if (!(size.x > 0 && size.y > 0 && size.z > 0)) throw new Error('that object has no volume to cast.');
+
+        // How much of the underside is flat on the plate (that's the opening), and
+        // how much other surface faces down (undercuts, which grip the casting).
+        const p = geo.attributes.position, idx = geo.index, n = idx ? idx.count : p.count;
+        const at = (i, v) => v.fromBufferAttribute(p, idx ? idx.getX(i) : i);
+        const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+        const flatTol = Math.max(0.05, size.z * 0.005);
+        let open = 0, under = 0;
+        for (let i = 0; i < n; i += 3) {
+          at(i, a); at(i + 1, b); at(i + 2, c);
+          const down = -((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) / 2;   // plan area, if it faces down
+          if (down <= 0) continue;
+          if (Math.max(a.z, b.z, c.z) < bb.min.z + flatTol) open += down; else under += down;
+        }
+        geo.dispose();
+        if (open < size.x * size.y * 0.05) {
+          throw new Error('a tray mould needs a flat underside to pour through. Turn the flat side down with Modify → Lay flat on face, or slice the model in half first.');
+        }
+
+        const stepX = size.x + o.wall, stepY = size.y + o.wall;
+        const copies = [];
+        for (let i = 0; i < o.cols; i++) for (let j = 0; j < o.rows; j++) {
+          const m = new THREE.Mesh(mesh.geometry, mesh.material);
+          m.applyMatrix4(new THREE.Matrix4().makeTranslation(i * stepX, j * stepY, 0).multiply(mesh.matrixWorld));
+          copies.push(CSG.fromMesh(m));
+        }
+        // The block starts a hair above the model's underside so the cut always breaks through.
+        const block = CSG.fromMesh(_mBox(bb.min.x - o.wall, bb.min.y - o.wall, bb.min.z + 0.02,
+          bb.max.x + o.wall + (o.cols - 1) * stepX, bb.max.y + o.wall + (o.rows - 1) * stepY, bb.max.z + o.floor));
+        const tray = block.subtract(CSG.combine(copies));
+        const full = block.volume(), left = tray.volume();
+        if (tray.triangleCount < 24 || left < full * 0.02 || left > full * 0.999) throw new Error('the hollow did not form — try a slightly different wall thickness.');
+        return { tray, undercut: under / (open + under) };
       }
 
       // Lay parts out ready to print: rotate each so `up` (its outward face normal,
@@ -4749,36 +5372,53 @@
         if (meshes.length > 1) return banner('⚠️ Combine the group into one solid first (Modify → Merge).');
         const mesh = meshes[0];
         const tris = mesh.geometry.index ? mesh.geometry.index.count / 3 : mesh.geometry.attributes.position.count / 3;
-        if (tris > 16000) banner('Working — that is a dense mesh, so this may take a moment…');
+        if (tris > 16000 && !window.CSGEngine.fromMesh(mesh).isFastReady) banner('Working — that is a dense mesh, so this may take a moment…');
 
         // NOTE: document.getElementById directly — the `$` shorthand lives in the
         // Paint module, not this one.
         const el = (id) => document.getElementById(id);
         const num = (id, d) => { const e = el(id); const v = e ? parseFloat(e.value) : NaN; return isFinite(v) ? v : d; };
+        if (el('mold-steps-box')) el('mold-steps-box').style.display = 'none';
         const kind = window.currentMoldKind ? window.currentMoldKind() : 'block';
         const sprue = num('mold-sprue', 6);
 
-        let res;
+        let res, plan = null, style = 'closed', turned = mesh;
+        const FLIP = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
         try {
-          if (kind === 'cast') {
-            const gap = num('cast-gap', 10);
-            res = _mRetry(j => buildSiliconeBox(mesh, {
-              gap: gap + j * 0.4, wall: num('cast-wall', 3), floor: num('cast-base', 3), lid: num('cast-lid', 3),
-              sprue: Math.max(1.2, sprue + j * 0.3), clear: num('cast-clear', 0.4)
+          if (kind === 'tray') {
+            // Turn the part so its best flat side is the opening.
+            plan = _mPlan(mesh, 'auto', 'open');
+            if (plan) turned = _mTurned(mesh, FLIP.clone().multiply(plan.q));
+            res = _mRetry(j => buildTrayMould(turned, {
+              wall: num('tray-wall', 4) + j * 0.3, floor: num('tray-floor', 3) + Math.abs(j) * 0.3,
+              cols: Math.round(num('tray-cols', 1)), rows: Math.round(num('tray-rows', 1))
             }));
+          } else if (kind === 'cast') {
+            const gap = num('cast-gap', 10);
+            const pick = (el('cast-style') && el('cast-style').value) || 'auto';
+            plan = pick === 'closed' ? null : _mPlan(mesh, 'auto', 'open');
+            // Silicone stretches, so it copes with some undercut.
+            if (plan && (pick === 'open' || plan.under < 0.12)) style = 'open';
+            if (pick === 'open' && !plan) throw new Error('an open box needs a part with a flat side to stand on. Choose the closed box.');
+            res = _mRetry(j => style === 'open'
+              ? buildSiliconeTray(mesh, plan, { gap: gap + j * 0.4, wall: num('cast-wall', 3), floor: num('cast-base', 3) })
+              : buildSiliconeBox(mesh, {
+                gap: gap + j * 0.4, wall: num('cast-wall', 3), floor: num('cast-base', 3), lid: num('cast-lid', 3),
+                sprue: Math.max(1.2, sprue + j * 0.3), clear: num('cast-clear', 0.4)
+              }));
           } else {
             const wall = num('mold-wall', 8);
-            const split = (el('mold-axis') && el('mold-axis').value) || 'x';
-            res = _mRetry(j => buildPourMould(mesh, {
+            plan = _mPlan(mesh, (el('mold-axis') && el('mold-axis').value) || 'auto', 'any');
+            if (!plan) throw new Error('that object has no volume to cast.');
+            res = _mRetry(j => buildPourMould(mesh, plan, {
               wall: wall + j * 0.5, sprue: Math.max(0.8, sprue + j * 0.4),
               vent: el('mold-vent') ? el('mold-vent').checked : true,
-              split: /^[xyz]$/.test(split) ? split : 'x',
-              pegR: num('mold-peg', 3), pegLenMul: num('mold-peglen', 2.4), pegClear: num('mold-clear', 0.15)
+              pegR: num('mold-peg', 3), pegLenMul: num('mold-peglen', 2), pegClear: num('mold-clear', 0.15)
             }));
           }
         } catch (err) {
           console.error('Mould build failed:', err);
-          return banner('⚠️ Couldn\'t build that ' + (kind === 'cast' ? 'silicone mould box' : 'mould') + ': ' + (err.message || err));
+          return banner('⚠️ Couldn\'t build that ' + ({ cast: 'silicone mould box', tray: 'tray mould' }[kind] || 'mould') + ': ' + (err.message || err));
         }
 
         const baseName = src.userData.name || src.name || 'Object';
@@ -4791,30 +5431,49 @@
           return m;
         };
         const anchor = new THREE.Box3().setFromObject(src).getCenter(new THREE.Vector3());
-        let made, msg;
-        if (kind === 'cast') {
+        const ml = (v) => (v / 1000 < 10 ? (v / 1000).toFixed(1) : Math.round(v / 1000)) + ' ml';
+        const UP = new THREE.Vector3(0, 0, 1), DOWN = new THREE.Vector3(0, 0, -1);
+        const hooks = plan && plan.under > 0.03, straight = plan && plan.sides > 0.3;
+        let made, msg, steps;
+        if (kind === 'tray') {
+          const t = mk(res.tray, 'tray mould');
+          _mLayout([{ mesh: t, up: new THREE.Vector3(0, 0, -1) }], anchor);
+          made = [t];
+          msg = 'Tray mould made, ready to print as it lies.';
+          steps = ['Print it as it lies, open side up. No supports needed.', 'Brush or spray on a release agent.', 'Pour level with the top and let it set.',
+            res.undercut > 0.02 ? 'This shape has undercuts that grip the casting: print the tray in a flexible filament (TPU).' : 'Turn it over and tap or flex it to release.'];
+        } else if (kind === 'cast' && style === 'open') {
+          const boxM = mk(res.box, 'silicone mould box');
+          _mLayout([{ mesh: boxM, up: UP }], anchor);
+          made = [boxM];
+          msg = 'Silicone mould box made in one piece, ready to print as it lies.';
+          steps = ['Print it as it lies. The part stands on the floor of the box, so it needs no supports.', `Pour in about ${ml(res.silicone)} of silicone, up to the rim.`, 'When it has cured, pull the rubber block out of the box.', `Turn the block over: the flat side is the opening. Each casting takes about ${ml(res.castVolume)}.`];
+        } else if (kind === 'cast') {
           const boxM = mk(res.box, 'mould box');
           const lidM = mk(res.lid, 'lid + pattern');
           // Box prints as it stands; the lid prints upside down — lid flat on the
           // plate, funnel and model pointing up.
           _mLayout([{ mesh: boxM, up: new THREE.Vector3(0, 0, 1) }, { mesh: lidM, up: new THREE.Vector3(0, 0, -1) }], anchor);
           made = [boxM, lidM];
-          msg = 'Silicone mould box created — print the box, and the lid upside down as laid out (the model may need supports). ' +
-                'Turn the lid over and drop it onto the box: the model hangs inside with an even gap all round. ' +
-                (res.holes ? 'Pour silicone through the larger hole in the lid; the small one lets air out. '
-                           : 'The box is too small for pour holes in the lid — pour before fitting it, or raise Silicone thickness. ') +
-                'Once cured, lift the lid away, take the block out and cut it open to free the model. The funnel leaves the channel you pour castings through.';
+          msg = 'Silicone mould box and lid made, ready to print as they lie.';
+          steps = ['Print both as they lie. The model may need supports.', 'Turn the lid over and drop it on the box: the model hangs inside with an even gap all round.',
+            res.holes ? 'Pour silicone through the larger hole. The small one lets air out.' : 'The box is too small for pour holes: fill it before fitting the lid, or raise Silicone thickness.',
+            'When it has cured, lift off the lid, take out the block and cut it open to free the model.', 'The funnel has left a channel in the rubber: pour your castings through it.'];
         } else {
-          const a = mk(res.csgA, 'mould A');
-          const b = mk(res.csgB, 'mould B');
-          // Each half prints with its parting face up, so the hollow is an open pit
-          // (no supports) and the face that has to seal is the cleanest one.
-          const n = new THREE.Vector3(); n.setComponent('xyz'.indexOf(res.axis), 1);
-          _mLayout([{ mesh: a, up: n.clone() }, { mesh: b, up: n.clone().negate() }], anchor);
+          const a = mk(res.base, res.flat ? 'mould base' : 'mould bottom half');
+          const b = mk(res.top, res.flat ? 'mould lid' : 'mould top half');
+          // The base prints hollow side up. A flat lid prints face down, which gives the
+          // casting a smooth back; a hollow top half is turned over so nothing overhangs.
+          _mLayout([{ mesh: a, up: UP }, { mesh: b, up: res.flat ? UP : DOWN }], anchor);
           made = [a, b];
-          const pegs = res.pegs ? res.pegs + ' alignment pegs' : 'no alignment pegs (' + (res.pegNote || 'no room for them') + ')';
-          msg = `Mould created — two halves laid out parting-face up, with ${pegs}, a pour funnel${res.vented ? ' and an air vent' : ''}. ` +
-                'Print both, put them face to face, clamp them, and pour through the funnel.';
+          msg = res.flat ? 'Mould made: a base with the whole shape in it, and a flat lid with the pour hole.' : 'Mould made: two halves that meet at the widest part of the model.';
+          steps = ['Print both as they lie. No supports needed.',
+            hooks ? 'Release agent on both faces. Parts of this shape hook into the mould, so print it in a flexible filament (TPU), or use the silicone mould instead.'
+              : straight ? 'Release agent on both faces. The straight sides grip a little, so be generous.' : 'Release agent on both faces.',
+            (res.flat ? 'Put the lid on the base' : 'Turn the top half over onto the bottom') + (res.pegs === 4 ? ' (one peg is offset, so it only fits one way)' : '') + ' and clamp.',
+            `Pour about ${ml(res.castVolume)} through the big hole${res.vents ? ' until it shows in the small vent' + (res.vents > 1 ? 's' : '') : ''}.`,
+            'When it has set, twist a screwdriver in the side slots to open it, then trim off the funnel.'];
+          if (res.pegs < 4) steps[2] += ' There are no alignment pegs: ' + (res.pegNote || 'no room for them') + '.';
         }
 
         // Keep the original around but out of the way — you may want to re-make the
@@ -4824,7 +5483,9 @@
         refreshSelectionVisual();
         attachGizmoToSelection();
         saveHistory(); updateStatus(); updateFloatingHUD();
-        banner(msg + ' The original is hidden.');
+        const list = el('mold-steps');
+        if (list) { list.innerHTML = ''; steps.forEach(t => { const li = document.createElement('li'); li.textContent = t; list.appendChild(li); }); el('mold-steps-box').style.display = ''; }
+        banner(msg + (hooks && kind === 'block' ? ' ⚠️ This shape has undercuts: see the steps in the Mould panel.' : ' The original is hidden.'));
       }
 
       function performSlice() {
@@ -4841,7 +5502,15 @@
 
         meshes.forEach(mesh => {
           mesh.updateMatrixWorld(true);
-          const geo = mesh.geometry.toNonIndexed().clone();
+          // Closed solids go through the solid engine, which always gives closed parts.
+          const quick = sliceSolid(mesh, point, normal);
+          if (quick) {
+            if (quick.crossed) crossedAny = true;
+            quick.pieces.forEach(p => { const parts = splitDisconnectedShells(p); if (parts) parts.forEach(x => created.push(x)); else created.push(p); });
+            return;
+          }
+          // Open meshes (rough scans) are clipped triangle by triangle.
+          const geo = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry.clone();
           geo.applyMatrix4(mesh.matrixWorld);
           const pos = geo.attributes.position;
           const colAttr = geo.attributes.color;
@@ -4895,6 +5564,8 @@
 
         transformControl.detach();
         scene.remove(root); objects = objects.filter(o => o !== root);
+        const name = root.userData.name || root.name;
+        if (name) created.forEach((m, i) => { m.userData.name = created.length > 1 ? `${name} part ${i + 1}` : name; });
         created.forEach(m => { setEmissive(m, 0x000000); m.castShadow = true; m.receiveShadow = true; scene.add(m); objects.push(m); });
 
         // Leave the user in a clean, movable state: disarm the slicer, switch back to
@@ -4927,7 +5598,7 @@
         mesh.castShadow = true; mesh.receiveShadow = true;
         scene.add(mesh); objects.push(mesh);
         selected.forEach(o=>setEmissive(o,0x000000));
-        selected=[mesh]; setEmissive(mesh,0x0e3d44); attachGizmoTarget(mesh);
+        selected=[mesh]; setEmissive(mesh,0x12100e); attachGizmoTarget(mesh);
         saveHistory(); updateStatus(); updateFloatingHUD();
         // Tell the user when the file is really several loose pieces, since Ungroup
         // can split them. Skipped on very dense meshes so a big import stays instant.
@@ -4959,7 +5630,7 @@
 
         selected.forEach(o => setEmissive(o, 0x000000));
         selected = meshes.slice();
-        selected.forEach(m => setEmissive(m, 0x0e3d44));
+        selected.forEach(m => setEmissive(m, 0x12100e));
         if (meshes.length) attachGizmoTarget(meshes[0]);
         saveHistory(); updateStatus(); updateFloatingHUD();
         banner(`Imported ${meshes.length} separate objects from ${baseName}.`);
@@ -4968,14 +5639,6 @@
       // ═══════════════════════════════════════════════════════════════════════════
       //   3D TEXT — type a string, pick a font, get an extruded solid.
       // ═══════════════════════════════════════════════════════════════════════════
-      const FONT_URLS = {
-        helvetiker:      'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/helvetiker_regular.typeface.json',
-        helvetiker_bold: 'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/helvetiker_bold.typeface.json',
-        optimer:         'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/optimer_regular.typeface.json',
-        optimer_bold:    'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/optimer_bold.typeface.json',
-        gentilis:        'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/gentilis_regular.typeface.json',
-        gentilis_bold:   'https://cdn.jsdelivr.net/npm/three@0.128.0/examples/fonts/gentilis_bold.typeface.json'
-      };
       const fontCache = {};
       const uploadedFonts = {};   // key → parsed THREE font from an uploaded TTF/OTF
       function loadFont3D(key) {
@@ -4989,10 +5652,7 @@
             fontCache[key] = f;
             return resolve(f);
           }
-          // Anything else may still be a CDN font from an older session.
-          if (!THREE.FontLoader || !FONT_URLS[key]) return reject(new Error('Unknown font'));
-          new THREE.FontLoader().load(FONT_URLS[key], font => { fontCache[key] = font; resolve(font); },
-            undefined, () => reject(new Error('Could not download that font')));
+          reject(new Error('Unknown font'));
         });
       }
 
@@ -5258,16 +5918,6 @@
       // result. Kept deliberately cheap: previews use coarser detail than the
       // final build, since they re-run on every slider move.
       window.MS_PREVIEW = {
-        thread: () => {
-          const g = (id, d) => { const e = document.getElementById(id); return e ? parseFloat(e.value) : d; };
-          const t = document.getElementById('thread-type');
-          const internal = t ? t.value === 'internal' : false;
-          const hand = document.getElementById('thread-hand');
-          const handedness = hand ? (hand.querySelector('.active') ? hand.querySelector('.active').dataset.hand : 'right') : 'right';
-          const pitch = g('thread-pitch', 1.5), length = g('thread-len', 20);
-          if (pitch <= 0 || pitch >= length) return null;
-          return buildThreadGeometry({ diameter: g('thread-dia', 10), pitch, length, internal, handedness });
-        },
         text3d: () => {
           const txt = (document.getElementById('text3d-input') || {}).value || '';
           if (!txt.trim()) return null;
@@ -5311,7 +5961,7 @@
             res: Math.min(80, parseInt(el('img3d-res', 160), 10)),   // coarse preview
             smooth: parseInt(el('img3d-rsmooth', 1), 10) || 0,
             flatten: parseInt(el('img3d-flatten', 0), 10) || 0,
-            invert: (document.getElementById('img3d-invert') || {}).checked || false
+            invert: !document.getElementById('img3d-invert').checked
           });
         }
       };
@@ -5321,19 +5971,10 @@
           diameter = 10,     // outer (major) diameter
           pitch = 1.5,       // distance between adjacent crests
           length = 20,       // axial length
-          internal = false,  // internal (nut) vs external (bolt)
           handedness = 'right'
         } = opts;
 
-        // Internal threads are only ever used as a CSG cutting tool (Booleans →
-        // Cut). The boolean engine here is a simple BSP-tree CSG, which gets
-        // unreliable — producing a torn, self-intersecting mess instead of a
-        // clean hole — when one operand is a fine, high-poly helix. External
-        // threads never go through a boolean (used standalone as a rod), so
-        // they can stay at full smoothness; internal ones are deliberately
-        // coarser to give the boolean engine a fighting chance.
-        const radialSegments = opts.radialSegments || (internal ? 18 : 32);
-        const stepsPerPitch = internal ? 6 : 12;
+        const radialSegments = 48, stepsPerPitch = 12;
 
         const majorR = diameter / 2;
         const threadDepth = Math.min(pitch * 0.6134, majorR * 0.6); // ISO metric-ish depth
@@ -5398,39 +6039,6 @@
         geo.computeVertexNormals();
         geo.center();
         return geo;
-      }
-
-      function createScrewThread() {
-        const diameter = parseFloat(document.getElementById('thread-dia').value) || 10;
-        const pitch = parseFloat(document.getElementById('thread-pitch').value) || 1.5;
-        const length = parseFloat(document.getElementById('thread-len').value) || 20;
-        const internal = (document.querySelector('#thread-type .toggle-btn.active') || {}).dataset?.tt === 'internal';
-        const handedness = (document.querySelector('#thread-hand .toggle-btn.active') || {}).dataset?.th || 'right';
-
-        if (pitch >= length) return banner("⚠️ Pitch must be smaller than the length.");
-        if (internal && (length / pitch) > 40) {
-          banner("⚠️ That's a lot of turns for one cut — a shorter length or coarser pitch cuts more reliably. Building anyway…");
-        } else {
-          banner("Building thread…");
-        }
-        setTimeout(() => {
-          try {
-            const geo = buildThreadGeometry({ diameter, pitch, length, internal, handedness });
-            const clean = makeGeometryCSGReady(geo);
-            const mesh = new THREE.Mesh(clean, new THREE.MeshStandardMaterial({ color: 0xb8b0a0, roughness: 0.5, metalness: 0.1, side: THREE.DoubleSide }));
-            mesh.geometry.computeBoundingBox();
-            const h = (mesh.geometry.boundingBox.max.z - mesh.geometry.boundingBox.min.z) / 2;
-            mesh.position.z = h + 0.01;
-            mesh.castShadow = true; mesh.receiveShadow = true;
-            scene.add(mesh); objects.push(mesh);
-            selected.forEach(o => setEmissive(o, 0x000000));
-            selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
-            saveHistory(); updateStatus(); updateFloatingHUD();
-            banner(`Created ${internal ? 'internal' : 'external'} thread — ⌀${diameter}mm, ${pitch}mm pitch, ${length}mm long.`);
-          } catch (err) {
-            console.error(err); banner("⚠️ Couldn't build that thread — try different settings.");
-          }
-        }, 30);
       }
 
       // ── Glyph hole detection ────────────────────────────────────────────────
@@ -5685,7 +6293,7 @@
           mesh.position.z = 12; mesh.castShadow = true; mesh.receiveShadow = true;
           scene.add(mesh); objects.push(mesh);
           selected.forEach(o => setEmissive(o, 0x000000));
-          selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+          selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
           saveHistory(); updateStatus(); updateFloatingHUD();
           banner(`Added 3D text "${text}".`);
         } catch (err) {
@@ -6008,7 +6616,7 @@
           res:       parseInt(el('img3d-res') ? el('img3d-res').value : 160, 10) || 160,
           smooth:    parseInt(el('img3d-rsmooth') ? el('img3d-rsmooth').value : 1, 10) || 0,
           flatten:   parseInt(el('img3d-flatten') ? el('img3d-flatten').value : 0, 10) || 0,
-          invert:    el('img3d-invert') ? el('img3d-invert').checked : false
+          invert:    !el('img3d-invert').checked      // the box reads "Light areas are highest"
         };
         banner('Reading image…');
         const reader = new FileReader();
@@ -6023,6 +6631,7 @@
               mesh.userData.name = (file.name || 'Relief').replace(/\.[^.]+$/, '');
               recenterMeshTransform(mesh);
               mesh.castShadow = true; mesh.receiveShadow = true;
+              mesh.position.add(freeSpotOnPlate(new THREE.Box3().setFromObject(mesh)));
               scene.add(mesh); objects.push(mesh);
               selected = [mesh];
               refreshSelectionVisual(); attachGizmoToSelection();
@@ -6105,9 +6714,10 @@
         mesh.position.z = 0.01;
         mesh.castShadow = true; mesh.receiveShadow = true;
         mesh.userData.name = 'QR code';
+        mesh.position.add(freeSpotOnPlate(new THREE.Box3().setFromObject(mesh)));
         scene.add(mesh); objects.push(mesh);
         selected.forEach(o => setEmissive(o, 0x000000));
-        selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+        selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
         saveHistory(); updateStatus(); updateFloatingHUD();
         banner(`Built ${moduleCount} dark modules as exact squares — no smoothing, so it scans.`);
         return mesh;
@@ -6165,9 +6775,10 @@
         mesh.position.z = 0.01;
         mesh.castShadow = true; mesh.receiveShadow = true;
         mesh.userData.name = 'Barcode';
+        mesh.position.add(freeSpotOnPlate(new THREE.Box3().setFromObject(mesh)));
         scene.add(mesh); objects.push(mesh);
         selected.forEach(o => setEmissive(o, 0x000000));
-        selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+        selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
         saveHistory(); updateStatus(); updateFloatingHUD();
         banner(`Built ${barCount} bars as exact rectangles \u2014 no smoothing, so it scans.`);
         return mesh;
@@ -6242,9 +6853,10 @@
               const h2 = (mesh.geometry.boundingBox.max.z - mesh.geometry.boundingBox.min.z) / 2;
               mesh.position.z = h2 + 0.01;
               mesh.castShadow = true; mesh.receiveShadow = true;
+              mesh.position.add(freeSpotOnPlate(new THREE.Box3().setFromObject(mesh)));
               scene.add(mesh); objects.push(mesh);
               selected.forEach(o => setEmissive(o, 0x000000));
-              selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+              selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
               saveHistory(); updateStatus(); updateFloatingHUD();
               banner(`Converted image to a smooth 3D solid (${outers.length} shape${outers.length>1?'s':''}, ${holes.length} hole${holes.length!==1?'s':''}).`);
             } catch (err) {
@@ -6567,6 +7179,542 @@
         } catch (err) { console.error(err); banner(`⚠️ Failed to import ${name}: ${err.message}`); }
       }
 
+      // ══ Photos to 3D ════════════════════════════════════════════════════════
+      // Makes a solid from several photos of one object, on this device.
+      //  1. cutOut() separates the object from a plain background in each photo.
+      //  2. photoViews() works out where each photo was taken from, and its scale.
+      //  3. carve() keeps only what lies inside every outline, as a field of
+      //     distances (above zero is inside), and skinField() turns it into a mesh.
+      //  4. colourFrom() paints each point from the photos that face it.
+      // Outlines can't show a dent or a hollow, so those come out filled in.
+      const PHOTO_PX = 560;                      // photos are worked on at this size
+      const PHOTO_SIDES = [['0', 'Front'], ['90', 'Right side'], ['180', 'Back'], ['270', 'Left side'], ['top', 'Top'], ['bottom', 'Underneath'],
+        ['45', 'Front right corner'], ['135', 'Back right corner'], ['225', 'Back left corner'], ['315', 'Front left corner']];
+      const photos = [];                         // { name, img, turn, side, level, W, H, rgb, mask, sd, box, thumb, issue }
+      let photoStamp = 0, photoWay = 'sides', photoReading = 0, photoMatch = null, settled = null;
+
+      // Squared distance from each pixel to the nearest one where on(i) is true.
+      function distanceTo(on, W, H) {
+        const n = Math.max(W, H), f = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1), out = new Float64Array(W * H);
+        for (let i = 0; i < W * H; i++) out[i] = on(i) ? 0 : 1e12;
+        const line = (from, step, len) => {
+          for (let q = 0; q < len; q++) f[q] = out[from + q * step];
+          let k = 0; v[0] = 0; z[0] = -Infinity; z[1] = Infinity;
+          for (let q = 1; q < len; q++) {
+            let s;
+            do { const p = v[k]; s = (f[q] + q * q - f[p] - p * p) / (2 * q - 2 * p); } while (s <= z[k] && --k >= 0);
+            k++; v[k] = q; z[k] = s; z[k + 1] = Infinity;
+          }
+          k = 0;
+          for (let q = 0; q < len; q++) { while (z[k + 1] < q) k++; const d = q - v[k]; out[from + q * step] = d * d + f[v[k]]; }
+        };
+        for (let x = 0; x < W; x++) line(x, W, H);
+        for (let y = 0; y < H; y++) line(y * W, 1, W);
+        return out;
+      }
+      // Connected areas of pixels: [{ list, edge }], where edge means it touches the border.
+      function pixelAreas(on, W, H) {
+        const seen = new Uint8Array(W * H), out = [];
+        for (let s = 0; s < W * H; s++) {
+          if (seen[s] || !on(s)) continue;
+          const list = [s]; seen[s] = 1; let edge = false;
+          for (let i = 0; i < list.length; i++) {
+            const p = list[i], x = p % W, y = (p / W) | 0;
+            if (!x || !y || x === W - 1 || y === H - 1) edge = true;
+            const go = (q) => { if (!seen[q] && on(q)) { seen[q] = 1; list.push(q); } };
+            if (x) go(p - 1); if (x < W - 1) go(p + 1); if (y) go(p - W); if (y < H - 1) go(p + W);
+          }
+          out.push({ list, edge });
+        }
+        return out;
+      }
+
+      // Fit a smooth colour surface to the background, so uneven light is allowed for.
+      function fitBackground(ch, W, H, use) {
+        const N = 6, A = new Float64Array(N * N), B = [0, 1, 2].map(() => new Float64Array(N)), b = new Float64Array(N);
+        const basis = (i) => { const x = (i % W) / W - 0.5, y = ((i / W) | 0) / H - 0.5; b[0] = 1; b[1] = x; b[2] = y; b[3] = x * x; b[4] = x * y; b[5] = y * y; };
+        for (const i of use) { basis(i); for (let r = 0; r < N; r++) { for (let c = 0; c < N; c++) A[r * N + c] += b[r] * b[c]; for (let k = 0; k < 3; k++) B[k][r] += b[r] * ch[k][i]; } }
+        for (let r = 0; r < N; r++) A[r * N + r] += use.length * 1e-6;
+        for (let p = 0; p < N; p++) for (let r = 0; r < N; r++) {
+          if (r === p) continue;
+          const m = A[r * N + p] / A[p * N + p];
+          for (let c = 0; c < N; c++) A[r * N + c] -= m * A[p * N + c];
+          for (let k = 0; k < 3; k++) B[k][r] -= m * B[k][p];
+        }
+        const co = B.map(q => q.map((v, r) => v / A[r * N + r]));
+        return (i, k) => { basis(i); let s = 0; for (let r = 0; r < N; r++) s += co[k][r] * b[r]; return s; };
+      }
+
+      // Which pixels belong to the object? level above 1 keeps more of the photo.
+      function cutOut(px, W, H, level, gaps) {
+        const n = W * H, mask = new Uint8Array(n);
+        let clear = 0; for (let i = 0; i < n; i++) if (px[i * 4 + 3] < 16) clear++;
+        if (clear > n * 0.02) for (let i = 0; i < n; i++) mask[i] = px[i * 4 + 3] >= 128 ? 1 : 0;      // already cut out
+        else {
+          const ch = [0, 1, 2].map(() => new Float32Array(n));          // brightness, then two of colour
+          for (let i = 0; i < n; i++) { const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2]; ch[0][i] = (r + g + b) / 3; ch[1][i] = r - g; ch[2][i] = (r + g) / 2 - b; }
+          const apart = (bg, i) => {
+            let l = ch[0][i] - bg(i, 0); const a = ch[1][i] - bg(i, 1), b = ch[2][i] - bg(i, 2);
+            if (l < 0 && Math.hypot(a, b) < 14) l *= 0.5;                // darker but the same colour is mostly shadow
+            return Math.hypot(l, a, b);
+          };
+          const rim = Math.max(3, Math.round(Math.min(W, H) * 0.04)), edge = [];
+          for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) if (x < rim || y < rim || x >= W - rim || y >= H - rim) edge.push(y * W + x);
+          let use = edge, bg = fitBackground(ch, W, H, use);
+          for (let t = 0; t < 4; t++) {                                  // leave out whatever isn't background
+            const d = edge.map(i => apart(bg, i)), mid = d.slice().sort((a, b) => a - b)[d.length >> 1];
+            use = edge.filter((_, k) => d[k] <= Math.max(6, mid * 1.8)); bg = fitBackground(ch, W, H, use);
+          }
+          let far = new Float32Array(n), T = 20;
+          for (let t = 0; t < 3; t++) {
+            const raw = new Float32Array(n); for (let i = 0; i < n; i++) raw[i] = apart(bg, i);
+            for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+              let s = 0, c = 0;
+              for (let v = Math.max(0, y - 1); v <= Math.min(H - 1, y + 1); v++) for (let u = Math.max(0, x - 1); u <= Math.min(W - 1, x + 1); u++) { s += raw[v * W + u]; c++; }
+              far[y * W + x] = s / c;
+            }
+            // the split that best separates near from far
+            const hist = new Float64Array(160); for (let i = 0; i < n; i++) hist[Math.min(159, far[i] | 0)]++;
+            let total = 0; hist.forEach((c, k) => { total += c * k; });
+            let w = 0, sum = 0, top = -1;
+            hist.forEach((c, k) => { w += c; sum += c * k; if (!w || w === n) return; const m0 = sum / w, m1 = (total - sum) / (n - w), s = w * (n - w) * (m0 - m1) ** 2; if (s > top) { top = s; T = k + 1; } });
+            T = Math.max(9, Math.min(34, T * 0.6));
+            if (t < 2) { const more = []; for (let i = 0; i < n; i += 5) if (far[i] < T * 0.8) more.push(i); if (more.length > 200) bg = fitBackground(ch, W, H, more); }
+          }
+          T /= level;
+          mask.fill(1);
+          pixelAreas(i => far[i] < T, W, H).forEach(a => {
+            let s = 0; a.list.forEach(i => { s += far[i]; });
+            if (a.edge || (gaps && a.list.length > n * 0.0012 && s / a.list.length < T * 0.6)) a.list.forEach(i => { mask[i] = 0; });
+          });
+        }
+        // Wipe specks and hairs, then keep the main object.
+        const out = distanceTo(i => !mask[i], W, H), core = new Uint8Array(n); for (let i = 0; i < n; i++) core[i] = out[i] > 2.5 ? 1 : 0;
+        const back = distanceTo(i => !!core[i], W, H); for (let i = 0; i < n; i++) mask[i] = mask[i] && back[i] <= 4 ? 1 : 0;
+        const areas = pixelAreas(i => !!mask[i], W, H).sort((a, b) => b.list.length - a.list.length);
+        areas.forEach((a, k) => { if (k && a.list.length < areas[0].list.length * 0.15) a.list.forEach(i => { mask[i] = 0; }); });
+        return { mask, cropped: areas.length > 0 && areas[0].edge, share: areas.length ? areas[0].list.length / n : 0 };
+      }
+
+      function readPhoto(p) {
+        const iw = p.img.naturalWidth, ih = p.img.naturalHeight, side = p.turn % 2, k = Math.min(1, PHOTO_PX / Math.max(iw, ih));
+        const w = Math.max(8, Math.round(iw * k)), h = Math.max(8, Math.round(ih * k)), W = p.W = side ? h : w, H = p.H = side ? w : h;
+        const c = document.createElement('canvas'); c.width = W; c.height = H;
+        const g = c.getContext('2d', { willReadFrequently: true }); g.imageSmoothingQuality = 'high';
+        g.translate(W / 2, H / 2); g.rotate(p.turn * Math.PI / 2); g.drawImage(p.img, -w / 2, -h / 2, w, h);
+        const data = g.getImageData(0, 0, W, H), px = data.data, cut = cutOut(px, W, H, p.level, document.getElementById('ph-gaps').checked), n = W * H;
+        p.stamp = ++photoStamp; p.mask = cut.mask; p.ok = cut.share > 0.004 && cut.share < 0.97;
+        p.issue = !p.ok ? 'Couldn\'t find the object. Move the slider, or use a plainer background.' : cut.cropped ? 'The object touches the edge of this photo.' : '';
+        p.box = null; p.sd = null; p.rgb = null;
+        if (p.ok) {
+          const inn = distanceTo(i => !p.mask[i], W, H), out = distanceTo(i => !!p.mask[i], W, H);
+          p.sd = new Float32Array(n); for (let i = 0; i < n; i++) p.sd[i] = p.mask[i] ? Math.min(1e4, Math.sqrt(inn[i])) - 0.5 : 0.5 - Math.sqrt(out[i]);
+          let x0 = W, y0 = H, x1 = 0, y1 = 0;
+          for (let i = 0; i < n; i++) if (p.mask[i]) { const x = i % W, y = (i / W) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+          p.box = { x0, y0, x1: x1 + 1, y1: y1 + 1 };
+          // Colours a little way in from the outline, spread outwards, so no background gets on the object.
+          const rgb = p.rgb = new Uint8Array(n * 3), seen = new Uint8Array(n), list = [];
+          for (let i = 0; i < n; i++) if (p.sd[i] > 2.5) { seen[i] = 1; list.push(i); rgb[i * 3] = px[i * 4]; rgb[i * 3 + 1] = px[i * 4 + 1]; rgb[i * 3 + 2] = px[i * 4 + 2]; }
+          for (let k2 = 0; k2 < list.length; k2++) {
+            const i = list[k2], x = i % W, y = (i / W) | 0;
+            const go = (q) => { if (seen[q]) return; seen[q] = 1; list.push(q); for (let c2 = 0; c2 < 3; c2++) rgb[q * 3 + c2] = rgb[i * 3 + c2]; };
+            if (x) go(i - 1); if (x < W - 1) go(i + 1); if (y) go(i - W); if (y < H - 1) go(i + W);
+          }
+        }
+        for (let i = 0; i < n; i++) if (!p.mask[i]) { px[i * 4] = px[i * 4] * 0.16 + 14; px[i * 4 + 1] = px[i * 4 + 1] * 0.14 + 11; px[i * 4 + 2] = px[i * 4 + 2] * 0.14 + 9; px[i * 4 + 3] = 255; }
+        g.setTransform(1, 0, 0, 1, 0, 0); g.putImageData(data, 0, 0); p.thumb = c;
+        photoMatch = null;
+      }
+
+      // Where each photo looks from. The object stands on z = 0, front facing -Y.
+      function photoViews(height) {
+        const use = photos.filter(p => p.ok), wide = (p) => p.box.x1 - p.box.x0, tall = (p) => p.box.y1 - p.box.y0, mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+        const base = (p) => ({ p, cx: (p.box.x0 + p.box.x1) / 2, off: 0 });
+        const around = (p, deg) => { const a = deg * Math.PI / 180; return { ...base(p), ux: Math.cos(a), uy: Math.sin(a), dir: new THREE.Vector3(Math.sin(a), -Math.cos(a), 0), cy: p.box.y1, sy: tall(p) / height, sx: tall(p) / height, free: true }; };
+        const views = [];
+        let hx, hy;
+        if (photoWay === 'sides') {
+          const of = (...k) => use.filter(p => k.includes(p.side)), fb = of('0', '180'), lr = of('90', '270'), tb = of('top', 'bottom');
+          const ratio = (l) => mean(l.map(p => wide(p) / tall(p)));
+          let w = fb.length ? ratio(fb) * height : 0, d = lr.length ? ratio(lr) * height : 0;
+          if (!w && !d) throw new Error('Add a photo of the front or a side as well.');
+          if (!w) w = tb.length ? ratio(tb) * d : d; if (!d) d = tb.length ? w / ratio(tb) : w;
+          hx = w / 2; hy = d / 2;
+          use.forEach(p => {
+            if (p.side === 'top' || p.side === 'bottom') {
+              const s = p.side === 'top' ? 1 : -1;
+              views.push({ ...base(p), ux: 1, uy: 0, flat: s, dir: new THREE.Vector3(0, 0, s), cy: (p.box.y0 + p.box.y1) / 2, sx: wide(p) / w, sy: tall(p) / d });
+            } else {
+              const v = around(p, +p.side), a = +p.side % 180;
+              if (a === 0) { v.sx = wide(p) / w; v.free = false; } else if (a === 90) { v.sx = wide(p) / d; v.free = false; }
+              views.push(v);
+            }
+          });
+        } else {
+          const turn = +document.getElementById('ph-turn').value, all = photos.length, highs = use.map(tall), high = mean(highs);
+          // Same size in every photo means the camera stayed put, so the middle of
+          // the turn is the average of where the object sits.
+          const still = use.every(p => Math.abs(tall(p) / high - 1) < 0.03 && p.W === use[0].W);
+          const axis = mean(use.map(p => (p.box.x0 + p.box.x1) / 2));
+          photos.forEach((p, i) => { if (!p.ok) return; const v = around(p, turn * i * 360 / all); if (still) { v.sx = high / height; v.off = (axis - v.cx) / v.sx; } views.push(v); });
+        }
+        settleViews(views, height);
+        if (photoWay !== 'sides') { hx = 0; views.forEach(v => { hx = Math.max(hx, wide(v.p) / 2 / v.sx + Math.abs(v.off)); }); hy = hx; }
+        views.forEach(v => { v.px = v.cx + v.off * v.sx; v.py = v.flat ? v.cy : v.cy - height / 2 * v.sy; v.near = 0; });
+        const set = { views, hx, hy, height };
+        // Six square-on photos can't show whether a face is flat or bulging, so they
+        // are taken as if from far away, which keeps flat faces flat.
+        return photoWay === 'round' ? allowForDistance(set) : set;
+      }
+      // Where a point lands in a photo. near is 1 / the camera's distance: things
+      // closer to the camera look bigger. Zero means so far away it makes no odds.
+      const across = (v, x, y, k) => v.px + (x * v.ux + y * v.uy) * k * v.sx;
+      const down = (v, y, z, k) => v.py - (v.flat ? v.flat * y : z) * k * v.sy;       // z from the middle of the object
+      const swell = (v, x, y, z) => 1 / (1 - (x * v.dir.x + y * v.dir.y + z * v.dir.z) * v.near);
+
+      // Photos taken close up are distorted. Try some camera distances and keep the
+      // one where the outlines agree best.
+      function allowForDistance(set) {
+        const size = Math.hypot(set.hx * 2, set.hy * 2, set.height), start = set.views, px = start.map(v => v.p.box.y1 - v.p.box.y0);
+        const avg = px.reduce((s, v) => s + v, 0) / px.length, sameLens = start.every(v => v.p.W === start[0].p.W);
+        const score = (s) => { const m = matchOf(s, carve(s, 44)); return m.reduce((t, q) => t + (1 - q.share), 0) / m.length; };
+        let best = set, low = score(set);
+        for (const far of [6, 4, 3, 2.2, 1.7]) {
+          // a photo where the object looks smaller was taken from further back
+          let views = start.map((v, i) => ({ ...v, near: 1 / (size * far) * (sameLens ? Math.max(0.6, Math.min(1.6, px[i] / avg)) : 1) }));
+          for (let t = 0; t < 4; t++) {
+            const g = carve({ ...set, views }, 36), ext = views.map(() => [Infinity, -Infinity, Infinity, -Infinity]);
+            for (let k = 0, q = 0; k < g.nz; k++) for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++, q++) {
+              if (g.F[q] <= -g.cell / 2 || g.F[q] > g.cell) continue;       // the skin is enough
+              const x = g.ox + i * g.cell, y = g.oy + j * g.cell, z = g.oz + k * g.cell - set.height / 2, l = Math.hypot(x, y, z) || 1, m = 1 + g.F[q] / l;
+              views.forEach((v, n) => {
+                const s = swell(v, x, y, z) * m, a = (x * v.ux + y * v.uy) * s, b = -z * s, e = ext[n];
+                if (a < e[0]) e[0] = a; if (a > e[1]) e[1] = a; if (b < e[2]) e[2] = b; if (b > e[3]) e[3] = b;
+              });
+            }
+            if (ext.some(e => !(e[1] > e[0] && e[3] > e[2]))) { views = null; break; }
+            views = views.map((v, n) => {        // rescale so the solid fills the same frame as the object in the photo
+              const e = ext[n], w = e[1] - e[0], h = e[3] - e[2], B = v.p.box, s = (w * (B.x1 - B.x0) + h * (B.y1 - B.y0)) / (w * w + h * h);
+              return { ...v, sx: s, sy: s, px: (B.x0 + B.x1) / 2 - (e[0] + e[1]) / 2 * s, py: (B.y0 + B.y1) / 2 - (e[2] + e[3]) / 2 * s };
+            });
+          }
+          if (!views) continue;
+          const next = { ...set, views, far }, s = score(next);
+          if (s < low - 0.002) { low = s; best = next; }
+        }
+        return best;
+      }
+
+      // Slide photos sideways until the outlines agree: a good fit leaves none of
+      // an outline without some solid behind it.
+      function settleViews(views, height) {
+        const side = views.filter(v => !v.flat), free = side.filter(v => v.free);
+        if (side.length < 3 || !free.length) return;
+        const S = 16, R = 64, reach = Math.max(...side.map(v => (v.p.box.x1 - v.p.box.x0) / 2 / v.sx + Math.abs(v.off))) * 1.1, cell = 2 * reach / R, B = Math.ceil(reach * 1.5 / cell) * 2;
+        const inside = (v, u, z) => { const x = Math.floor(v.cx + (u + v.off) * v.sx), y = Math.floor(v.cy - z * v.sy); return x >= 0 && y >= 0 && x < v.p.W && y < v.p.H && v.p.mask[y * v.p.W + x] === 1; };
+        const bins = side.map(() => new Uint8Array(B)), at = new Int32Array(side.length), on = side.map(() => new Uint8Array(B));
+        const bad = () => {
+          let miss = 0, all = 0;
+          for (let s = 0; s < S; s++) {
+            const z = (s + 0.5) / S * height;
+            side.forEach((v, k) => { bins[k].fill(0); for (let b = 0; b < B; b++) on[k][b] = inside(v, (b - B / 2 + 0.5) * cell * 1.5, z) ? 1 : 0; });
+            for (let j = 0; j < R; j++) for (let i = 0; i < R; i++) {
+              const x = -reach + (i + 0.5) * cell, y = -reach + (j + 0.5) * cell; let k = 0;
+              for (; k < side.length; k++) { const v = side[k], b = at[k] = Math.floor((x * v.ux + y * v.uy) / (cell * 1.5) + B / 2); if (b < 0 || b >= B || !on[k][b]) break; }
+              if (k === side.length) for (k = 0; k < side.length; k++) bins[k][at[k]] = 1;
+            }
+            for (let k = 0; k < side.length; k++) for (let b = 0; b < B; b++) if (on[k][b]) { all++; if (!bins[k][b]) miss++; }
+          }
+          return all ? miss / all : 1;
+        };
+        let best = bad();
+        for (const step of [0.12, 0.06, 0.03, 0.015]) for (let again = 0; again < 3; again++) {
+          let moved = false;
+          for (const v of free) for (const s of [step * reach, -step * reach]) {
+            const was = v.off; v.off = was + s; const now = bad();
+            if (now < best - 0.0004) { best = now; moved = true; } else v.off = was;
+          }
+          if (!moved) break;
+        }
+      }
+
+      function carve(set, detail, room = 0) {
+        const { views, hx, hy, height } = set, cell = Math.max(hx * 2, hy * 2, height) / detail, pad = 2 + room;
+        const nx = Math.ceil(hx * 2 / cell) + pad * 2 + 1, ny = Math.ceil(hy * 2 / cell) + pad * 2 + 1, nz = Math.ceil(height / cell) + pad * 2 + 1;
+        const ox = -(nx - 1) / 2 * cell, oy = -(ny - 1) / 2 * cell, oz = -pad * cell - 0.37 * cell, F = new Float32Array(nx * ny * nz);
+        for (let k = 0, q = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++, q++) {
+          const z = oz + k * cell; F[q] = Math.min(z, height - z, hx - Math.abs(ox + i * cell), hy - Math.abs(oy + j * cell));
+        }
+        const far = (8 + room * 2) * cell;                    // no need to be exact well outside
+        const look = (p, u, v) => {              // distance to the outline in pixels, blended between pixels
+          u -= 0.5; v -= 0.5;
+          const cu = Math.max(0, Math.min(p.W - 1.001, u)), cv = Math.max(0, Math.min(p.H - 1.001, v)), i = cu | 0, j = cv | 0, a = cu - i, b = cv - j, q = j * p.W + i, d = p.sd;
+          const s = (d[q] * (1 - a) + d[q + 1] * a) * (1 - b) + (d[q + p.W] * (1 - a) + d[q + p.W + 1] * a) * b, out = Math.hypot(u - cu, v - cv);
+          return out > 0.01 ? Math.min(s, 0) - out : s;
+        };
+        views.forEach(v => {
+          const s = 2 / (v.sx + v.sy);
+          for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) {
+            const y = oy + j * cell, z = oz + k * cell - height / 2; let q = (k * ny + j) * nx;
+            for (let i = 0; i < nx; i++, q++) { if (F[q] < -far) continue; const x = ox + i * cell, m = swell(v, x, y, z), d = look(v.p, across(v, x, y, m), down(v, y, z, m)) * s / m; if (d < F[q]) F[q] = d; }
+          }
+        });
+        return { F, nx, ny, nz, ox, oy, oz, cell };
+      }
+
+      // How much of each outline the finished solid accounts for, 0 to 1.
+      function matchOf(set, g) {
+        return set.views.map(v => {
+          const size = g.cell * 1.6 * (1 + v.near * Math.hypot(set.hx, set.hy, set.height / 2)), W = Math.ceil(v.p.W / v.sx / size) + 2, H = Math.ceil(v.p.H / v.sy / size) + 2, hit = new Uint8Array(W * H);
+          for (let k = 0, q = 0; k < g.nz; k++) for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++, q++) {
+            if (g.F[q] <= -g.cell * 0.5) continue;
+            const x = g.ox + i * g.cell, y = g.oy + j * g.cell, z = g.oz + k * g.cell - set.height / 2, m = swell(v, x, y, z);
+            const a = Math.floor(across(v, x, y, m) / v.sx / size), b = Math.floor(down(v, y, z, m) / v.sy / size);
+            if (a >= 0 && b >= 0 && a < W && b < H) hit[b * W + a] = 1;
+          }
+          let all = 0, got = 0;
+          for (let b = 0; b < H; b++) for (let a = 0; a < W; a++) {
+            const x = Math.floor((a + 0.5) * size * v.sx), y = Math.floor((b + 0.5) * size * v.sy);
+            if (x < v.p.W && y < v.p.H && v.p.mask[y * v.p.W + x]) { all++; got += hit[b * W + a]; }
+          }
+          return { p: v.p, share: all ? got / all : 0 };
+        });
+      }
+
+      // Round off the edges where outlines meet. Averaging the distances leaves flat
+      // and gently curved areas where they are, and only eases the corners.
+      function softenField(g, reach) {
+        const r = Math.round(reach); if (r < 1) return;
+        const { nx, ny, nz } = g, n = Math.max(nx, ny, nz), line = new Float32Array(n);
+        const run = (from, step, len) => {
+          let sum = 0; const at = (i) => line[i < 0 ? 0 : i >= len ? len - 1 : i];
+          for (let i = 0; i < len; i++) line[i] = g.F[from + i * step];
+          for (let i = -r; i <= r; i++) sum += at(i);
+          for (let i = 0; i < len; i++) { g.F[from + i * step] = sum / (2 * r + 1); sum += at(i + r + 1) - at(i - r); }
+        };
+        for (let t = 0; t < 2; t++) {
+          for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) run((k * ny + j) * nx, 1, nx);
+          for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) run(k * ny * nx + i, nx, ny);
+          for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) run(j * nx + i, nx * ny, nz);
+        }
+      }
+
+      // The surface where the field crosses zero. Each cube is split into six
+      // tetrahedra, which can't leave holes however awkward the shape.
+      function skinField(g) {
+        const { F, nx, ny, nz, ox, oy, oz, cell } = g, V = [], T = [], made = new Map(), tiny = cell * 1e-3;
+        for (let i = 0; i < F.length; i++) if (Math.abs(F[i]) < tiny) F[i] = F[i] < 0 ? -tiny : tiny;
+        const step = [0, 1, nx, nx + 1, nx * ny, nx * ny + 1, nx * ny + nx, nx * ny + nx + 1];
+        const tets = [[0, 1, 3, 7], [0, 3, 2, 7], [0, 2, 6, 7], [0, 6, 4, 7], [0, 4, 5, 7], [0, 5, 1, 7]];
+        const point = (q, a, b) => {
+          if (a > b) { const t = a; a = b; b = t; }
+          const lo = q + step[a], key = lo * 8 + (b - a); let id = made.get(key);
+          if (id !== undefined) return id;
+          const hi = q + step[b], t = F[lo] / (F[lo] - F[hi]), d = b - a, x = lo % nx, y = ((lo / nx) | 0) % ny, z = (lo / (nx * ny)) | 0;
+          id = V.length / 3; made.set(key, id);
+          V.push(ox + (x + (d & 1 ? t : 0)) * cell, oy + (y + (d & 2 ? t : 0)) * cell, oz + (z + (d & 4 ? t : 0)) * cell);
+          return id;
+        };
+        for (let k = 0; k < nz - 1; k++) for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+          const q = (k * ny + j) * nx + i; let c = 0; for (let m = 0; m < 8; m++) if (F[q + step[m]] > 0) c++;
+          if (!c || c === 8) continue;
+          for (const t of tets) {
+            const inn = [], out = []; t.forEach((m, at) => (F[q + step[m]] > 0 ? inn : out).push(at));
+            if (!inn.length || !out.length) continue;
+            const P = (a, b) => point(q, t[a], t[b]);
+            // whether the corners, in this order, are an even shuffle of the tetrahedron
+            const order = [...inn, ...out]; let odd = false; for (let a = 0; a < 4; a++) for (let b = a + 1; b < 4; b++) if (order[a] > order[b]) odd = !odd;
+            const tri = (a, b, d) => { if (odd) T.push(a, d, b); else T.push(a, b, d); };
+            const [a, b, d, e] = order;
+            if (inn.length === 1) tri(P(a, b), P(a, d), P(a, e));
+            else if (inn.length === 3) tri(P(a, e), P(b, e), P(d, e));
+            else { const p = P(a, d), r = P(a, e), s = P(b, e), u = P(b, d); tri(p, r, s); tri(p, s, u); }
+          }
+        }
+        // Turn it the right way out if need be, and lose loose specks.
+        let vol = 0; for (let i = 0; i < T.length; i += 3) { const a = T[i] * 3, b = T[i + 1] * 3, c = T[i + 2] * 3; vol += V[a] * (V[b + 1] * V[c + 2] - V[b + 2] * V[c + 1]) + V[a + 1] * (V[b + 2] * V[c] - V[b] * V[c + 2]) + V[a + 2] * (V[b] * V[c + 1] - V[b + 1] * V[c]); }
+        if (vol < 0) for (let i = 0; i < T.length; i += 3) { const t = T[i + 1]; T[i + 1] = T[i + 2]; T[i + 2] = t; }
+        const uf = joiner(V.length / 3), count = new Map(); for (let i = 0; i < T.length; i += 3) { uf.join(T[i], T[i + 1]); uf.join(T[i], T[i + 2]); }
+        for (let i = 0; i < T.length; i += 3) { const r = uf.find(T[i]); count.set(r, (count.get(r) || 0) + 1); }
+        const most = Math.max(0, ...count.values()), keep = [];
+        for (let i = 0; i < T.length; i += 3) if (count.get(uf.find(T[i])) > most * 0.02) keep.push(T[i], T[i + 1], T[i + 2]);
+        return { V: new Float32Array(V), T: keep };
+      }
+
+      // Take off the fine ripple left by the pixels without shrinking the shape.
+      function relax(V, T, times) {
+        const n = V.length / 3;
+        for (let r = 0; r < times * 2; r++) {
+          const sum = new Float32Array(V.length), num = new Uint16Array(n), k = r % 2 ? -0.53 : 0.5;
+          for (let i = 0; i < T.length; i += 3) for (let e = 0; e < 3; e++) {
+            const a = T[i + e], b = T[i + (e + 1) % 3]; num[a]++; for (let c = 0; c < 3; c++) sum[a * 3 + c] += V[b * 3 + c];
+          }
+          for (let i = 0; i < n; i++) if (num[i]) for (let c = 0; c < 3; c++) V[i * 3 + c] += k * (sum[i * 3 + c] / num[i] - V[i * 3 + c]);
+        }
+      }
+
+      function colourFrom(set, g, V, T) {
+        const n = V.length / 3, N = new Float32Array(V.length), out = new Float32Array(V.length);
+        for (let i = 0; i < T.length; i += 3) {
+          const a = T[i] * 3, b = T[i + 1] * 3, c = T[i + 2] * 3, ux = V[b] - V[a], uy = V[b + 1] - V[a + 1], uz = V[b + 2] - V[a + 2], wx = V[c] - V[a], wy = V[c + 1] - V[a + 1], wz = V[c + 2] - V[a + 2];
+          const x = uy * wz - uz * wy, y = uz * wx - ux * wz, z = ux * wy - uy * wx; for (const p of [a, b, c]) { N[p] += x; N[p + 1] += y; N[p + 2] += z; }
+        }
+        const solidAt = (x, y, z) => { const i = Math.round((x - g.ox) / g.cell), j = Math.round((y - g.oy) / g.cell), k = Math.round((z - g.oz) / g.cell);
+          return i < 0 || j < 0 || k < 0 || i >= g.nx || j >= g.ny || k >= g.nz ? null : g.F[(k * g.ny + j) * g.nx + i] > g.cell * 0.3; };
+        for (let q = 0; q < n; q++) {
+          const x = V[q * 3], y = V[q * 3 + 1], z = V[q * 3 + 2], l = Math.hypot(N[q * 3], N[q * 3 + 1], N[q * 3 + 2]) || 1, a = N[q * 3] / l, b = N[q * 3 + 1] / l, c = N[q * 3 + 2] / l;
+          let w = 0, best = -2; const rgb = [0, 0, 0], spare = [0.7, 0.7, 0.7];
+          for (const v of set.views) {
+            const f = a * v.dir.x + b * v.dir.y + c * v.dir.z; if (f <= 0.05 && f <= best) continue;
+            const p = v.p, zm = z - set.height / 2, m2 = swell(v, x, y, zm), px = Math.max(0, Math.min(p.W - 1, Math.floor(across(v, x, y, m2)))), py = Math.max(0, Math.min(p.H - 1, Math.floor(down(v, y, zm, m2)))), o = (py * p.W + px) * 3;
+            if (f > best) { best = f; for (let k = 0; k < 3; k++) spare[k] = p.rgb[o + k] / 255; }
+            if (f <= 0.05) continue;
+            let hidden = false;                  // is another part of the object in the way?
+            for (let s = 2.5; s < 400; s++) { const h = solidAt(x + (a + v.dir.x * s) * g.cell, y + (b + v.dir.y * s) * g.cell, z + (c + v.dir.z * s) * g.cell); if (h === null) break; if (h) { hidden = true; break; } }
+            if (hidden) continue;
+            const m = f * f * f * f; w += m; for (let k = 0; k < 3; k++) rgb[k] += m * p.rgb[o + k] / 255;
+          }
+          for (let k = 0; k < 3; k++) out[q * 3 + k] = w > 1e-4 ? rgb[k] / w : spare[k];
+        }
+        return out;
+      }
+
+      // Lining the photos up is the slow part, so it's done once and kept until a
+      // photo, its order or the way round changes. Always worked out at 50 mm tall;
+      // the finished shape is scaled to the height asked for.
+      function settledPhotos() {
+        const key = [photoWay, photoWay === 'round' && document.getElementById('ph-turn').value, ...photos.map(p => p.stamp + (photoWay === 'sides' ? p.side : ''))].join();
+        if (!settled || settled.key !== key) settled = { key, set: photoViews(50) };
+        return settled.set;
+      }
+      function buildFromPhotos(detail, colour) {
+        const ready = photos.filter(p => p.ok);
+        if (ready.length < 3) throw new Error(photos.length > 2 ? 'The object couldn\'t be found in enough of the photos. Use a plainer background, or move the cut-out sliders.' : 'Add at least 3 photos. 6 or more gives a much better shape.');
+        const height = +document.getElementById('ph-height').value;
+        if (!(height >= 1 && height <= 1000)) throw new Error('The height must be between 1 and 1000 mm.');
+        const set = settledPhotos(), reach = +document.getElementById('ph-smooth').value / 100 * detail, g = carve(set, detail, Math.round(reach) * 2);
+        photoMatch = matchOf(set, g);
+        softenField(g, reach);
+        const { V, T } = skinField(g);
+        if (T.length < 90) throw new Error('These photos don\'t fit together. Check which side each one shows, and the cut-outs.');
+        relax(V, T, 3);
+        let z0 = Infinity, z1 = -Infinity; for (let i = 2; i < V.length; i += 3) { if (V[i] < z0) z0 = V[i]; if (V[i] > z1) z1 = V[i]; }
+        const C = colour ? colourFrom(set, g, V, T) : null, pos = new Float32Array(T.length * 3), col = C && new Float32Array(T.length * 3);
+        T.forEach((v, i) => { for (let k = 0; k < 3; k++) { pos[i * 3 + k] = V[v * 3 + k]; if (C) col[i * 3 + k] = C[v * 3 + k]; } });
+        let geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        if (C) geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        else geo = CSGEngine.simplify(geo, g.cell * 0.04);   // flat areas don't need thousands of triangles
+        geo.scale(height / (z1 - z0), height / (z1 - z0), height / (z1 - z0));       // exactly the height asked for
+        geo.computeVertexNormals();
+        return geo;
+      }
+
+      // ── The panel ───────────────────────────────────────────────────────────
+      const photoColour = () => document.getElementById('ph-colour').checked;
+      function photosChanged() {
+        photoMatch = null; renderPhotos();
+        if (photos.filter(p => p.ok).length < 3 || photoReading) { if (window.MS_PREVIEW_REFRESH) MS_PREVIEW_REFRESH(); return; }
+        document.getElementById('ph-note').textContent = 'Working out the shape…';
+        clearTimeout(photoWait); photoWait = setTimeout(() => { if (window.MS_PREVIEW_REFRESH) MS_PREVIEW_REFRESH(); }, 60);
+      }
+      let photoWait = 0;
+      const breathe = () => new Promise(r => setTimeout(r, 0));
+
+      async function addPhotos(files) {
+        const list = Array.from(files).filter(f => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif|heic)$/i.test(f.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        const failed = [];
+        photoReading += list.length; renderPhotos();
+        for (const f of list) {
+          if (photos.length >= 36) { photoReading--; continue; }
+          const url = URL.createObjectURL(f), img = new Image();
+          try {
+            await new Promise((ok, no) => { img.onload = ok; img.onerror = no; img.src = url; });
+            const p = { name: f.name, img, turn: 0, level: 1, side: nextSide(f.name) };
+            readPhoto(p); photos.push(p);
+          } catch (e) { failed.push(f.name); }
+          URL.revokeObjectURL(url);
+          photoReading--; renderPhotos(); await breathe();
+        }
+        photosChanged();
+        if (failed.length) banner('⚠️ Couldn\'t read ' + failed.join(', ') + '. Save as JPG or PNG and try again.');
+        else if (photos.length >= 36) banner('That\'s the most photos it can use (36).');
+      }
+      // Go by the file name if it says, otherwise the next side without a photo.
+      function nextSide(name) {
+        const used = new Set(photos.map(p => p.side)), said = [['front', '0'], ['back', '180'], ['rear', '180'], ['left', '270'], ['right', '90'], ['top', 'top'], ['bottom', 'bottom'], ['under', 'bottom']].filter(([w]) => name.toLowerCase().includes(w));
+        if (said.length === 1) return said[0][1];
+        return (PHOTO_SIDES.find(([v]) => !used.has(v)) || PHOTO_SIDES[0])[0];
+      }
+
+      function renderPhotos() {
+        const box = document.getElementById('ph-list'), round = photoWay === 'round';
+        document.getElementById('ph-turn-row').style.display = round ? '' : 'none';
+        document.getElementById('ph-help').textContent = round
+          ? 'Take 8 to 12 photos at even steps in one full circle, starting at the front, and add them in order. If you turned the object instead, turning it clockwise (seen from above) counts as moving to the right.'
+          : 'Take the front, back, both sides, top and underneath, square on. Then check each photo below says the right side.';
+        box.textContent = '';
+        photos.forEach((p, i) => {
+          const row = document.createElement('div'); row.className = 'ph-row';
+          const pic = document.createElement('div'); pic.className = 'ph-pic'; pic.appendChild(p.thumb); pic.title = p.name;
+          const main = document.createElement('div'); main.className = 'ph-main';
+          const press = (text, title, fn, off) => { const b = document.createElement('button'); b.className = 'mini-btn'; b.textContent = text; b.title = title; b.setAttribute('aria-label', title); b.disabled = !!off; b.onclick = fn; return b; };
+          const line = document.createElement('div'); line.className = 'ph-line';
+          if (round) {
+            const at = document.createElement('span'); at.textContent = (i + 1) + '. ' + (i ? Math.round(i * 360 / photos.length) + '°' : 'Front');
+            const swap = (d) => () => { [photos[i], photos[i + d]] = [photos[i + d], photos[i]]; photosChanged(); };
+            line.append(at, press('↑', 'Move earlier', swap(-1), !i), press('↓', 'Move later', swap(1), i === photos.length - 1));
+          } else {
+            const pick = document.createElement('select'); PHOTO_SIDES.forEach(([v, t]) => pick.add(new Option(t, v))); pick.value = p.side; pick.setAttribute('aria-label', 'Which side this photo shows');
+            pick.onchange = () => { p.side = pick.value; photosChanged(); }; line.appendChild(pick);
+          }
+          line.append(press('⟳', 'Turn this photo', () => { p.turn = (p.turn + 1) % 4; readPhoto(p); photosChanged(); }), press('✕', 'Remove this photo', () => { photos.splice(i, 1); photosChanged(); }));
+          const cut = document.createElement('label'); cut.className = 'ph-cut'; cut.append('Cut-out');
+          const bar = document.createElement('input'); Object.assign(bar, { type: 'range', min: -1.5, max: 1.5, step: 0.1, value: Math.log(p.level) }); bar.title = 'Left removes more background, right keeps more of the object';
+          bar.onchange = () => { p.level = Math.exp(+bar.value); readPhoto(p); photosChanged(); }; cut.appendChild(bar);
+          main.append(line, cut);
+          const m = photoMatch && photoMatch.find(q => q.p === p), issue = p.issue || (m && m.share < 0.88 ? 'Doesn\'t fit the others. Check ' + (round ? 'the order' : 'which side it shows') + ' and the cut-out.' : '');
+          if (issue) { const s = document.createElement('div'); s.className = 'ph-issue'; s.textContent = issue; main.appendChild(s); }
+          row.append(pic, main); box.appendChild(row);
+        });
+        const n = photos.length, note = document.getElementById('ph-note');
+        note.textContent = photoReading ? 'Reading photos, ' + photoReading + ' to go…' : !n ? '' : n < 3 ? 'Add ' + (3 - n) + ' more to see a shape. 6 or more is best.' : n < 6 ? n + ' photos. 6 or more gives a better shape.' : n + ' photos.';
+      }
+
+      function wirePhotos() {
+        const $p = (id) => document.getElementById(id), drop = $p('ph-drop'), input = $p('ph-input');
+        drop.onclick = () => input.click();
+        drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } };
+        input.onchange = () => { addPhotos(Array.from(input.files)); input.value = ''; };
+        ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('dragover'); }));
+        ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('dragover'); }));
+        drop.addEventListener('drop', e => addPhotos(e.dataTransfer.files));
+        document.querySelectorAll('#ph-way .toggle-btn').forEach(b => { b.onclick = () => { photoWay = b.dataset.way; document.querySelectorAll('#ph-way .toggle-btn').forEach(x => x.classList.toggle('active', x === b)); photosChanged(); }; });
+        $p('ph-turn').onchange = photosChanged;
+        $p('ph-gaps').onchange = () => { photos.forEach(readPhoto); photosChanged(); };
+        // The preview also says which photos don't fit.
+        window.MS_PREVIEW.photos = () => {
+          if (photoReading || photos.filter(p => p.ok).length < 3) return null;
+          const note = $p('ph-note');
+          try { const g = buildFromPhotos(56, photoColour()); renderPhotos(); return g; }
+          catch (e) { renderPhotos(); note.textContent = e.message; return null; }
+        };
+        $p('bld-photo3d-run').onclick = () => {
+          if (photoReading) return banner('Still reading the photos. Try again in a moment.');
+          banner('Making the 3D object…');
+          setTimeout(() => {
+            try {
+              const colour = photoColour(), geo = buildFromPhotos(+$p('ph-detail').value, colour);
+              const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial(colour ? { color: 0xffffff, vertexColors: true, roughness: 0.75 } : { color: 0xb0b8c8, roughness: 0.45 }));
+              recenterMeshTransform(mesh);
+              placeNewSolid(mesh, 'Object from photos');
+              const poor = photos.filter(p => p.issue || photoMatch.some(m => m.p === p && m.share < 0.88)).length;
+              banner(poor ? `Made from ${photos.length} photos, but ${poor} of them may be wrong. Open Photos to 3D to check them.` : `Made a 3D object from ${photos.length} photos.`);
+            } catch (e) { console.warn('Photos to 3D:', e); banner('⚠️ ' + e.message); }
+          }, 40);
+        };
+        renderPhotos();
+      }
+
       // ═══════════════════════════════════════════════════════════════════════════
       //   EXPORT  (STL binary · OBJ · 3MF)
       // ═══════════════════════════════════════════════════════════════════════════
@@ -6579,8 +7727,6 @@
         const meshes = gatherExportMeshes();
         if (!meshes.length) return { empty: true };
 
-        const weld = makeWelder(1e-4);
-        const edges = new Map();          // welded edge -> use count
         let tris = 0, degenerate = 0, flipped = 0;
         let overhangArea = 0, totalArea = 0;
         const bbox = new THREE.Box3();
@@ -6611,17 +7757,6 @@
             const tilt = Math.acos(Math.max(-1, Math.min(1, n.dot(up)))) * 180 / Math.PI;
             if (tilt > 90 + (90 - o.overhang)) overhangArea += area;
 
-            // Edge bookkeeping for the watertight test.
-            const wa = weld(a), wb = weld(b), wc = weld(c);
-            const key = (p, q) => {
-              const kp = p.x + ',' + p.y + ',' + p.z, kq = q.x + ',' + q.y + ',' + q.z;
-              return kp < kq ? kp + '|' + kq : kq + '|' + kp;
-            };
-            [[wa, wb], [wb, wc], [wc, wa]].forEach(([p, q]) => {
-              if (p === q) return;
-              const k = key(p, q);
-              edges.set(k, (edges.get(k) || 0) + 1);
-            });
           }
         });
 
@@ -6678,11 +7813,10 @@
           }
         } catch (e) { probes = 0; }
 
-        let open = 0, nonManifold = 0;
-        edges.forEach(count => {
-          if (count === 1) open++;              // a boundary — the mesh has a hole
-          else if (count > 2) nonManifold++;    // more than two faces share an edge
-        });
+        // The same check that marks faults in the view, so the two always agree.
+        const checks = meshes.map(m => checkNow(m.geometry)), faulty = checks.filter(c => !c.ok);
+        const open = checks.reduce((s, c) => s + (c.open || 0), 0), nonManifold = checks.reduce((s, c) => s + (c.extra || 0), 0);
+        const unchecked = checks.filter(c => c.skipped).length, flat = checks.filter(c => c.flat).length;
 
         const size = new THREE.Vector3();
         bbox.getSize(size);
@@ -6691,7 +7825,7 @@
         return {
           meshes: meshes.length, tris,
           open, nonManifold, degenerate,
-          watertight: open === 0 && nonManifold === 0,
+          watertight: !faulty.length, faults: faulty.length ? faultWords(faulty) : '', unchecked, flat,
           thinSpots, thinnest: (thinnest === Infinity ? null : thinnest), probes,
           overhangPct: totalArea > 0 ? (overhangArea / totalArea) * 100 : 0,
           size: { x: size.x, y: size.y, z: size.z },
@@ -6714,13 +7848,11 @@
           rows.push('<div class="pc-row pc-' + state + '"><span class="pc-dot"></span><div><b>' +
                     label + '</b>' + (detail ? '<br><span class="pc-detail">' + detail + '</span>' : '') + '</div></div>');
 
-        if (r.watertight) row('ok', 'Watertight', 'No holes or non-manifold edges — safe to slice.');
-        else {
-          const bits = [];
-          if (r.open) bits.push(r.open + ' open edge' + (r.open === 1 ? '' : 's') + ' (holes in the surface)');
-          if (r.nonManifold) bits.push(r.nonManifold + ' non-manifold edge' + (r.nonManifold === 1 ? '' : 's') + ' (faces meeting badly)');
-          row('bad', 'Not watertight', bits.join(' · ') + '. Slicers may fill this in unpredictably.');
-        }
+        if (!r.watertight) row('bad', 'The model has a fault', r.faults.charAt(0).toUpperCase() + r.faults.slice(1) +
+          '. Slicers may guess wrongly here. Press Fix model to put it right.');
+        else if (r.unchecked) row('warn', 'Too detailed to check for faults', 'One or more parts have over 1.5 million triangles.');
+        else if (r.flat) row('warn', 'Flat part', 'A flat picture has no thickness, so it won\'t print as it is.');
+        else row('ok', 'Solid', 'No holes or faults, so it\'s safe to slice.');
 
         if (r.degenerate) row('warn', r.degenerate + ' zero-area triangle' + (r.degenerate === 1 ? '' : 's'),
           'Harmless to print, but they can upset booleans. Exporting cleans them up.');
@@ -6819,12 +7951,6 @@
         link.href = url; link.download = filename; link.rel = 'noopener';
         document.body.appendChild(link);
         link.click();
-
-        // iOS Safari without canShare: the click won't save, so also open the blob
-        // in a new tab as a last resort so the data is reachable.
-        const isIOS = /iP(hone|ad|od)/.test(navigator.platform) ||
-          (navigator.userAgent.includes('Mac') && 'ontouchend' in document);
-        if (isIOS && !file) { try { window.open(url, '_blank'); } catch(e){} }
 
         setTimeout(() => { URL.revokeObjectURL(url); if (link.parentNode) link.parentNode.removeChild(link); }, 1500);
       }
@@ -7164,7 +8290,11 @@
         clearSketchHistory();
         currentMode = 'sketching'; transformControl.detach(); selected=[]; updateFloatingHUD();
         document.getElementById('sketch-tools').style.display = 'block';
-        banner("Sketch plane set to the face. Draw your profile — it follows the surface tilt.");
+        updateFloatingHUD(); setSketchTool('line');
+        // turn to face the drawing surface
+        const face = activeSketch.n.clone(); if (face.dot(camera.position.clone().sub(activeSketch.origin)) < 0) face.negate();
+        flyCamera(activeSketch.origin.clone().addScaledVector(face, Math.min(260, Math.max(90, camera.position.distanceTo(activeSketch.origin)))).add(new THREE.Vector3(0, Math.abs(face.z) > 0.99 ? -0.5 : 0, 0)), activeSketch.origin.clone(), 380);
+        banner('Now draw. ' + SKETCH_TIPS.line);
       }
 
       function getSketchPt2D() {
@@ -7180,274 +8310,415 @@
         return activeSketch.origin.clone().addScaledVector(activeSketch.u, x).addScaledVector(activeSketch.v, y);
       }
 
-      function findLineIntersection(p1, p2, p3, p4) {
-        let d = (p2.x - p1.x) * (p4.y - p3.y) - (p2.y - p1.y) * (p4.x - p3.x);
-        if (Math.abs(d) < 1e-6) return null;
-        let u = ((p3.x - p1.x) * (p4.y - p3.y) - (p3.y - p1.y) * (p4.x - p3.x)) / d;
-        let v = ((p3.x - p1.x) * (p2.y - p1.y) - (p3.y - p1.y) * (p2.x - p1.x)) / d;
-        if (u >= 0.001 && u <= 0.999 && v >= 0.001 && v <= 0.999) return new THREE.Vector2(p1.x + u * (p2.x - p1.x), p1.y + u * (p2.y - p1.y));
-        return null;
+
+      // ── Sketch geometry ─────────────────────────────────────────────────────
+      // A sketch is a list of straight segments. Pieces of one arc, circle or
+      // curve share an id (`c`), so they behave as one thing when you hover,
+      // trim or move them.
+      let _curveId = Date.now() % 1e9;
+      const newCurveId = () => ++_curveId;
+      function addSketchPath(pts, curved) {
+        const c = curved ? newCurveId() : undefined;
+        for (let i = 0; i + 1 < pts.length; i++) injectRawSegment(pts[i], pts[i + 1], c);
+      }
+      function injectRawSegment(p1, p2, c) {
+        if (p1.distanceTo(p2) < 1e-3) return;
+        const s = { p1: p1.clone(), p2: p2.clone() };
+        if (c) s.c = c;
+        activeSketch.segments.push(s);
       }
 
+      // Cut lines where they cross or touch, so every junction is a shared point.
       function splitAllIntersections() {
-        let segments = activeSketch.segments;
-        for (let p = 0; p < 3; p++) {
-          let newSegments = []; let splitOccurred = false;
-          for (let i = 0; i < segments.length; i++) {
-            let s1 = segments[i]; let splitPoints = [];
-            for (let j = 0; j < segments.length; j++) {
-              if (i === j) continue;
-              let hit = findLineIntersection(s1.p1, s1.p2, segments[j].p1, segments[j].p2);
-              if (hit && !splitPoints.some(pt => pt.distanceTo(hit) < 1e-3)) splitPoints.push(hit);
-            }
-            if (splitPoints.length > 0) {
-              splitOccurred = true;
-              let pts = [s1.p1, ...splitPoints, s1.p2];
-              pts.sort((a, b) => a.distanceTo(s1.p1) - b.distanceTo(s1.p1));
-              for (let k = 0; k < pts.length - 1; k++) newSegments.push({ p1: pts[k], p2: pts[k+1] });
-            } else newSegments.push(s1);
+        const segs = activeSketch.segments, tol = 1e-3;
+        const boxes = segs.map(s => [Math.min(s.p1.x, s.p2.x) - tol, Math.min(s.p1.y, s.p2.y) - tol, Math.max(s.p1.x, s.p2.x) + tol, Math.max(s.p1.y, s.p2.y) + tol]);
+        const cuts = segs.map(() => []);
+        const onSeg = (p, s, list) => {           // p lies along s, away from its ends
+          const dx = s.p2.x - s.p1.x, dy = s.p2.y - s.p1.y, L2 = dx * dx + dy * dy;
+          const t = ((p.x - s.p1.x) * dx + (p.y - s.p1.y) * dy) / L2;
+          if (t <= 0 || t >= 1 || p.distanceTo(s.p1) < tol || p.distanceTo(s.p2) < tol) return;
+          if (Math.abs((p.x - s.p1.x) * dy - (p.y - s.p1.y) * dx) / Math.sqrt(L2) < tol) list.push({ t, p });
+        };
+        for (let i = 0; i < segs.length; i++) for (let j = i + 1; j < segs.length; j++) {
+          const A = boxes[i], B = boxes[j];
+          if (A[0] > B[2] || B[0] > A[2] || A[1] > B[3] || B[1] > A[3]) continue;
+          const s = segs[i], q = segs[j];
+          onSeg(q.p1, s, cuts[i]); onSeg(q.p2, s, cuts[i]); onSeg(s.p1, q, cuts[j]); onSeg(s.p2, q, cuts[j]);
+          const ax = s.p2.x - s.p1.x, ay = s.p2.y - s.p1.y, bx = q.p2.x - q.p1.x, by = q.p2.y - q.p1.y, d = ax * by - ay * bx;
+          if (Math.abs(d) < 1e-9) continue;
+          const t = ((q.p1.x - s.p1.x) * by - (q.p1.y - s.p1.y) * bx) / d, u = ((q.p1.x - s.p1.x) * ay - (q.p1.y - s.p1.y) * ax) / d;
+          if (t <= 0 || t >= 1 || u <= 0 || u >= 1) continue;
+          const p = new THREE.Vector2(s.p1.x + ax * t, s.p1.y + ay * t);
+          if ([s.p1, s.p2, q.p1, q.p2].some(e => e.distanceTo(p) < tol)) continue;
+          cuts[i].push({ t, p }); cuts[j].push({ t: u, p });
+        }
+        const out = [], seen = new Set(), key = (p) => Math.round(p.x * 500) + ',' + Math.round(p.y * 500);
+        segs.forEach((s, i) => {
+          const pts = [s.p1, ...cuts[i].sort((a, b) => a.t - b.t).map(c => c.p), s.p2];
+          for (let k = 0; k + 1 < pts.length; k++) {
+            if (pts[k].distanceTo(pts[k + 1]) < tol) continue;
+            const a = key(pts[k]), b = key(pts[k + 1]), id = a < b ? a + '|' + b : b + '|' + a;
+            if (seen.has(id)) continue;           // the same line drawn twice
+            seen.add(id);
+            const n = { p1: pts[k].clone(), p2: pts[k + 1].clone() }; if (s.c) n.c = s.c;
+            out.push(n);
           }
-          segments = newSegments; if (!splitOccurred) break;
+        });
+        activeSketch.segments = out;
+      }
+
+      // Points and what joins them.
+      function sketchGraph(segs) {
+        const ids = new Map(), pts = [], at = [];
+        const id = (p) => {
+          const x = Math.round(p.x * 200), y = Math.round(p.y * 200);
+          for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) { const h = ids.get((x + i) + ',' + (y + j)); if (h !== undefined && pts[h].distanceTo(p) < 0.006) return h; }
+          ids.set(x + ',' + y, pts.length); pts.push(p); at.push([]); return pts.length - 1;
+        };
+        const ends = segs.map((s, i) => { const a = id(s.p1), b = id(s.p2); if (a !== b) { at[a].push(i); at[b].push(i); } return [a, b]; });
+        return { pts, at, ends };
+      }
+
+      // The closed areas of a drawing. A loop inside another is a hole; a loop
+      // inside a hole is solid again. Loose ends are ignored.
+      function sketchRegions(segs) {
+        const { pts, at, ends } = sketchGraph(segs);
+        const alive = segs.map((_, i) => ends[i][0] !== ends[i][1]), deg = at.map(l => l.length);
+        const loose = []; deg.forEach((d, v) => { if (d === 1) loose.push(v); });
+        const openEnds = loose.map(v => pts[v]);
+        while (loose.length) {
+          const v = loose.pop(), i = at[v].find(i => alive[i]); if (i === undefined) continue;
+          alive[i] = false; const o = ends[i][0] === v ? ends[i][1] : ends[i][0];
+          deg[v]--; if (--deg[o] === 1) loose.push(o);
         }
-        activeSketch.segments = segments;
+        // walk the outside of each connected piece
+        const seen = new Set(), loops = [];
+        for (let s = 0; s < pts.length; s++) {
+          if (seen.has(s) || !at[s].some(i => alive[i])) continue;
+          const comp = [], stack = [s]; seen.add(s);
+          while (stack.length) { const v = stack.pop(); comp.push(v); at[v].forEach(i => { if (!alive[i]) return; const o = ends[i][0] === v ? ends[i][1] : ends[i][0]; if (!seen.has(o)) { seen.add(o); stack.push(o); } }); }
+          const start = comp.reduce((m, v) => pts[v].x < pts[m].x || (pts[v].x === pts[m].x && pts[v].y < pts[m].y) ? v : m);
+          // from the leftmost point, always take the most clockwise turn available
+          const loop = [start]; let v = start, back = Math.PI, first = null;
+          for (let guard = 0; guard < segs.length * 2 + 4; guard++) {
+            let best = null, ba = Infinity;
+            at[v].forEach(i => {
+              if (!alive[i]) return;
+              const o = ends[i][0] === v ? ends[i][1] : ends[i][0], a = Math.atan2(pts[o].y - pts[v].y, pts[o].x - pts[v].x);
+              let turn = a - back; while (turn <= 1e-9) turn += Math.PI * 2; while (turn > Math.PI * 2 + 1e-9) turn -= Math.PI * 2;
+              if (turn < ba) { ba = turn; best = o; }
+            });
+            if (best === null) break;
+            if (first === null) first = best; else if (v === start && best === first) break;
+            back = Math.atan2(pts[v].y - pts[best].y, pts[v].x - pts[best].x);
+            loop.push(best); v = best;
+          }
+          if (loop[loop.length - 1] === start) loop.pop();
+          // a piece pinched at one point is several loops: peel them apart
+          const st = [], pos = new Map();
+          const emit = (l) => { if (l.length < 3) return; const p = l.map(i => pts[i]), a = THREE.ShapeUtils.area(p); if (Math.abs(a) > 1e-3) loops.push({ p: a < 0 ? p.reverse() : p, a: Math.abs(a) }); };
+          loop.forEach(x => { if (pos.has(x)) { const k = pos.get(x); const sub = st.splice(k); sub.forEach(y => pos.delete(y)); emit(sub); } pos.set(x, st.length); st.push(x); });
+          emit(st);
+        }
+        const inside = (q, poly) => { let r = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a.y > q.y) !== (b.y > q.y) && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y) + a.x) r = !r; } return r; };
+        loops.sort((a, b) => b.a - a.a);
+        loops.forEach((l, i) => { l.up = -1; const q = l.p[0].clone().lerp(l.p[1], 0.5); for (let j = 0; j < i; j++) if (inside(q, loops[j].p)) l.up = j; l.depth = l.up < 0 ? 0 : loops[l.up].depth + 1; });
+        const shapes = [];
+        loops.forEach((l) => { if (l.depth % 2) return; l.shape = new THREE.Shape(l.p.map(p => p.clone())); shapes.push(l.shape); });
+        loops.forEach((l) => { if (l.depth % 2) loops[l.up].shape.holes.push(new THREE.Path(l.p.slice().reverse().map(p => p.clone()))); });
+        return { shapes, openEnds, holes: loops.filter(l => l.depth % 2).length };
       }
 
-      function injectRawSegment(p1, p2) {
-        if (p1.distanceTo(p2) < 1e-2) return;
-        activeSketch.segments.push({ p1: p1.clone(), p2: p2.clone() });
+      // ── Curves ──────────────────────────────────────────────────────────────
+      const arcSteps = (r, sweep) => Math.max(4, Math.min(160, Math.ceil(Math.abs(sweep) / (2 * Math.acos(Math.max(0, 1 - 0.01 / Math.max(r, 0.02)))))));
+      function circlePoints(c, r) {
+        const n = Math.max(32, Math.min(160, Math.ceil(arcSteps(r, Math.PI * 2) / 4) * 4));
+        const out = Array.from({ length: n }, (_, i) => new THREE.Vector2(c.x + Math.cos(i / n * Math.PI * 2) * r, c.y + Math.sin(i / n * Math.PI * 2) * r));
+        out.push(out[0].clone());
+        return out;
+      }
+      // A true circular arc from a to b that passes through m.
+      function arcThrough(a, m, b) {
+        const d = 2 * (a.x * (m.y - b.y) + m.x * (b.y - a.y) + b.x * (a.y - m.y));
+        if (Math.abs(d) < 1e-4 * a.distanceTo(b)) return { pts: [a.clone(), b.clone()], r: Infinity };
+        const A = a.lengthSq(), M = m.lengthSq(), B = b.lengthSq();
+        const c = new THREE.Vector2((A * (m.y - b.y) + M * (b.y - a.y) + B * (a.y - m.y)) / d, (A * (b.x - m.x) + M * (a.x - b.x) + B * (m.x - a.x)) / d);
+        const r = c.distanceTo(a), ang = (p) => Math.atan2(p.y - c.y, p.x - c.x), T = Math.PI * 2, wrap = (x) => ((x % T) + T) % T;
+        const a0 = ang(a); let sweep = wrap(ang(b) - a0); if (wrap(ang(m) - a0) > sweep) sweep -= T;
+        const n = arcSteps(r, sweep), pts = [a.clone()];
+        for (let i = 1; i < n; i++) pts.push(new THREE.Vector2(c.x + Math.cos(a0 + sweep * i / n) * r, c.y + Math.sin(a0 + sweep * i / n) * r));
+        pts.push(b.clone());
+        return { pts, r, c };
+      }
+      // A smooth curve through every point, without the bulges and loops the old
+      // one made when points were unevenly spaced.
+      function smoothCurve(points) {
+        const p = points.filter((q, i) => !i || q.distanceTo(points[i - 1]) > 1e-3);
+        if (p.length < 3) return p.map(q => q.clone());
+        const closed = p.length > 3 && p[0].distanceTo(p[p.length - 1]) < 1e-3;
+        const src = (closed ? p.slice(0, -1) : p).map(q => new THREE.Vector3(q.x, q.y, 0));
+        const out = new THREE.CatmullRomCurve3(src, closed, 'centripetal').getPoints(src.length * 14).map(q => new THREE.Vector2(q.x, q.y));
+        if (closed) out[out.length - 1].copy(out[0]);
+        return out;
       }
 
-      // ── Corner fillet: round the join between two straight segments ──────────
-      // Click near a corner; find the two segments meeting there, then replace the
-      // sharp vertex with a tangent arc of the chosen radius (like filleting the
-      // corner of a square). Both lines are trimmed back to their tangent points.
-      function filletCornerAt(clickPt) {
-        const radius = parseFloat(document.getElementById('sk-fillet-rad').value) || 5;
-
-        // 1. Find the segment endpoint (vertex) nearest the click.
-        let bestVert = null, bestDist = 6.0; // click tolerance in mm
-        activeSketch.segments.forEach(seg => {
-          [seg.p1, seg.p2].forEach(v => {
-            const d = clickPt.distanceTo(v);
-            if (d < bestDist) { bestDist = d; bestVert = v; }
+      // ── Rounding a sketch corner (line to line, line to arc, anything) ──────
+      // Returns null if there's no corner there, or if the radius doesn't fit.
+      function sketchCorner(v, radius) {
+        const g = sketchGraph(activeSketch.segments), segs = activeSketch.segments;
+        const id = g.pts.findIndex(p => p.distanceTo(v) < 0.01);
+        if (id < 0 || g.at[id].length !== 2) return null;
+        const run = (first) => {                  // follow one side: a line, or a whole curve
+          const list = [first], pts = [g.pts[id]]; let at = id, i = first;
+          for (;;) {
+            at = g.ends[i][0] === at ? g.ends[i][1] : g.ends[i][0]; pts.push(g.pts[at]);
+            if (!segs[i].c || at === id || g.at[at].length !== 2) break;
+            const n = g.at[at].find(j => j !== i); if (segs[n].c !== segs[i].c) break;
+            i = n; list.push(i);
+          }
+          return { list, pts };
+        };
+        const [ia, ib] = g.at[id], A = run(ia), B = run(ib);
+        if (A.list.includes(ib)) return null;
+        const dir = (R) => R.pts[1].clone().sub(R.pts[0]).normalize(), da = dir(A), db = dir(B);
+        const turn = Math.acos(Math.max(-1, Math.min(1, -da.dot(db)))) * 180 / Math.PI;
+        if (turn < 12 || turn > 175) return null;
+        const side = Math.sign(da.x * db.y - da.y * db.x);
+        const len = [0]; for (let i = 1; i < A.pts.length; i++) len.push(len[i - 1] + A.pts[i].distanceTo(A.pts[i - 1]));
+        const total = len[len.length - 1];
+        const segN = (i) => { const d = A.pts[i + 1].clone().sub(A.pts[i]).normalize(); return new THREE.Vector2(-d.y * side, d.x * side); };
+        const on = (s) => {                       // the ball touching side A at distance s
+          let i = 0; while (i < A.pts.length - 2 && len[i + 1] < s) i++;
+          const t = (s - len[i]) / (len[i + 1] - len[i]), p = A.pts[i].clone().lerp(A.pts[i + 1], t);
+          const mid = segN(i), n0 = i ? mid.clone().add(segN(i - 1)).normalize() : mid, n1 = i < A.pts.length - 2 ? mid.clone().add(segN(i + 1)).normalize() : mid;
+          return { i, p, c: p.clone().addScaledVector(n0.clone().lerp(n1, t).normalize(), radius) };
+        };
+        const touch = (c) => {
+          let best = Infinity, hit = null;
+          for (let i = 0; i + 1 < B.pts.length; i++) {
+            const a = B.pts[i], b = B.pts[i + 1], d = b.clone().sub(a), t = Math.max(0, Math.min(1, c.clone().sub(a).dot(d) / d.lengthSq())), p = a.clone().addScaledVector(d, t), q = p.distanceTo(c);
+            if (q < best) { best = q; hit = { i, p, end: i === B.pts.length - 2 && t > 1 - 1e-9 }; }
+          }
+          hit.d = best; return hit;
+        };
+        const N = Math.max(60, A.pts.length * 6); let lo = 0, s = null;
+        for (let k = 1; k <= N; k++) { const x = total * k / N; if (touch(on(x).c).d >= radius - 1e-9) { let a = lo, b = x; for (let q = 0; q < 40; q++) { const m = (a + b) / 2; touch(on(m).c).d >= radius ? b = m : a = m; } s = b; break; } lo = x; }
+        if (s === null) return { fits: false };
+        const P = on(s), Q = touch(P.c);
+        if (Q.end && Q.p.distanceTo(P.c) > radius + 1e-6) return { fits: false };
+        const a0 = Math.atan2(P.p.y - P.c.y, P.p.x - P.c.x), T = Math.PI * 2;
+        let sweep = Math.atan2(Q.p.y - P.c.y, Q.p.x - P.c.x) - a0; sweep = ((sweep % T) + T * 1.5) % T - Math.PI;
+        const n = arcSteps(radius, sweep), arc = [P.p.clone()];
+        for (let i = 1; i < n; i++) arc.push(new THREE.Vector2(P.c.x + Math.cos(a0 + sweep * i / n) * radius, P.c.y + Math.sin(a0 + sweep * i / n) * radius));
+        arc.push(Q.p.clone());
+        return { fits: true, arc, apply() {
+          const drop = new Set(), keep = [];
+          [[A, P.i, P.p], [B, Q.i, Q.p]].forEach(([R, i, p]) => {
+            for (let k = 0; k <= i; k++) drop.add(R.list[k]);
+            if (p.distanceTo(R.pts[i + 1]) > 1e-3) { const o = { p1: p.clone(), p2: R.pts[i + 1].clone() }; if (segs[R.list[i]].c) o.c = segs[R.list[i]].c; keep.push(o); }
           });
-        });
-        if (!bestVert) { banner("Click nearer a corner where two straight lines meet."); return; }
+          activeSketch.segments = segs.filter((_, i) => !drop.has(i)).concat(keep);
+          addSketchPath(arc, true);
+        } };
+      }
+      // ── Drawing on the sketch plane ─────────────────────────────────────────
+      const sketchSize = () => Math.max(0.05, parseFloat(document.getElementById('sk-fillet-rad').value) || 5);
+      // How many millimetres one screen pixel covers at the pointer.
+      function sketchPx() {
+        const p = pt3D(0, 0); const q = activeSketch.liveCursor ? pt3D(activeSketch.liveCursor.x, activeSketch.liveCursor.y) : p;
+        const d = Math.max(0.1, q.sub(camera.position).dot(camera.getWorldDirection(new THREE.Vector3())));
+        return 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / renderer.domElement.clientHeight;
+      }
+      function nearestSegment(pt) {
+        let best = -1, bd = pickPx(10, 20) * sketchPx();
+        activeSketch.segments.forEach((s, i) => { const d = distanceToSegment(pt, s.p1, s.p2); if (d < bd) { bd = d; best = i; } });
+        return best;
+      }
+      // The whole piece a segment belongs to: a line, or a curve up to its junctions.
+      function sketchPiece(i) {
+        const segs = activeSketch.segments; if (i < 0) return [];
+        if (!segs[i].c) return [i];
+        const g = sketchGraph(segs), out = new Set([i]), stack = [i];
+        while (stack.length) { const k = stack.pop(); g.ends[k].forEach(v => { if (g.at[v].length !== 2) return; g.at[v].forEach(j => { if (!out.has(j) && segs[j].c === segs[i].c) { out.add(j); stack.push(j); } }); }); }
+        return [...out];
+      }
+      function nearestCorner(pt) {
+        const g = sketchGraph(activeSketch.segments); let best = null, bd = pickPx(16, 28) * sketchPx();
+        g.pts.forEach((p, i) => { const d = p.distanceTo(pt); if (d < bd && isSketchNode(g, i)) { bd = d; best = p; } });
+        return best;
+      }
+      // A real corner or end, not just a facet inside a curve.
+      function isSketchNode(g, i) {
+        if (g.at[i].length !== 2) return true;
+        const [a, b] = g.at[i].map(k => activeSketch.segments[k].c);
+        return !(a && a === b);
+      }
 
-        // 2. Collect straight segments that touch this vertex (within a small eps).
-        const eps = 0.05;
-        const touching = [];
-        activeSketch.segments.forEach((seg, idx) => {
-          if (seg.p1.distanceTo(bestVert) < eps) touching.push({ idx, seg, near: 'p1', far: seg.p2 });
-          else if (seg.p2.distanceTo(bestVert) < eps) touching.push({ idx, seg, near: 'p2', far: seg.p1 });
-        });
-        if (touching.length !== 2) {
-          banner(touching.length < 2 ? "Need two lines meeting at that corner." : "That corner has more than two lines — can't fillet it cleanly.");
-          return;
-        }
-
-        const A = touching[0], B = touching[1];
-        // Direction unit vectors pointing AWAY from the corner along each line.
-        const dirA = new THREE.Vector2(A.far.x - bestVert.x, A.far.y - bestVert.y);
-        const dirB = new THREE.Vector2(B.far.x - bestVert.x, B.far.y - bestVert.y);
-        const lenA = dirA.length(), lenB = dirB.length();
-        if (lenA < 1e-4 || lenB < 1e-4) { banner("Degenerate corner."); return; }
-        dirA.multiplyScalar(1/lenA); dirB.multiplyScalar(1/lenB);
-
-        // 3. Corner half-angle: cos(theta) = dirA·dirB.
-        let cosT = Math.max(-1, Math.min(1, dirA.x*dirB.x + dirA.y*dirB.y));
-        const theta = Math.acos(cosT);          // full interior angle between the lines
-        if (theta < 0.05 || theta > Math.PI - 0.05) {
-          banner("Those lines are nearly straight or overlapping — no corner to round.");
-          return;
-        }
-        // Setback distance from the corner to each tangent point.
-        const setback = radius / Math.tan(theta / 2);
-        if (setback > lenA - 1e-3 || setback > lenB - 1e-3) {
-          banner(`Radius too big for these lines (max ≈ ${(Math.min(lenA,lenB)*Math.tan(theta/2)).toFixed(1)} mm here).`);
-          return;
-        }
-
-        sketchSnapshot();
-
-        // 4. Tangent points on each line.
-        const tanA = new THREE.Vector2(bestVert.x + dirA.x*setback, bestVert.y + dirA.y*setback);
-        const tanB = new THREE.Vector2(bestVert.x + dirB.x*setback, bestVert.y + dirB.y*setback);
-
-        // 5. Arc centre: along the bisector, at distance radius/sin(theta/2) from corner.
-        const bis = new THREE.Vector2(dirA.x + dirB.x, dirA.y + dirB.y);
-        const bisLen = bis.length();
-        if (bisLen < 1e-6) { banner("Degenerate corner."); return; }
-        bis.multiplyScalar(1/bisLen);
-        const centreDist = radius / Math.sin(theta / 2);
-        const centre = new THREE.Vector2(bestVert.x + bis.x*centreDist, bestVert.y + bis.y*centreDist);
-
-        // 6. Trim the two original segments so they end at their tangent points.
-        if (A.near === 'p1') A.seg.p1.copy(tanA); else A.seg.p2.copy(tanA);
-        if (B.near === 'p1') B.seg.p1.copy(tanB); else B.seg.p2.copy(tanB);
-
-        // 7. Build the arc from tanA to tanB around centre (short way).
-        let a0 = Math.atan2(tanA.y - centre.y, tanA.x - centre.x);
-        let a1 = Math.atan2(tanB.y - centre.y, tanB.x - centre.x);
-        let sweep = a1 - a0;
-        while (sweep <= -Math.PI) sweep += Math.PI*2;
-        while (sweep >   Math.PI) sweep -= Math.PI*2;   // take the minor arc
-        const steps = Math.max(4, Math.ceil(Math.abs(sweep) / (Math.PI/24)));
-        let prev = tanA.clone();
-        for (let i = 1; i <= steps; i++) {
-          const a = a0 + sweep * (i/steps);
-          const p = new THREE.Vector2(centre.x + Math.cos(a)*radius, centre.y + Math.sin(a)*radius);
-          activeSketch.segments.push({ p1: prev.clone(), p2: p.clone() });
-          prev = p;
-        }
-
+      function filletCornerAt(pt) {
+        const v = nearestCorner(pt); if (!v) { banner('Tap a corner to round it.'); return; }
+        const c = sketchCorner(v, sketchSize());
+        if (!c) { banner('That isn\'t a corner between two lines.'); return; }
+        if (!c.fits) { banner(`${sketchSize()} mm is too big for that corner — try a smaller radius.`); return; }
+        sketchSnapshot(); c.apply(); renderSegments();
+        banner(`Corner rounded at ${sketchSize()} mm.`);
+      }
+      function roundAllCorners() {
+        const g = sketchGraph(activeSketch.segments), pts = g.pts.filter((p, i) => g.at[i].length === 2 && isSketchNode(g, i)).map(p => p.clone());
+        let done = 0, missed = 0; sketchSnapshot();
+        pts.forEach(p => { const c = sketchCorner(p, sketchSize()); if (!c) return; if (c.fits) { c.apply(); done++; } else missed++; });
+        if (!done) activeSketch.undoStack.pop();
         renderSegments();
-        banner(`Corner rounded — ${radius.toFixed(1)} mm radius.`);
+        banner(done ? `Rounded ${done} corner${done > 1 ? 's' : ''}${missed ? ` — ${missed} too tight for this radius` : ''}.` : missed ? 'That radius is too big for these corners.' : 'No corners to round yet.');
       }
 
       // ── Sketch-level undo (per drawn element) ─────────────────────────────
-      // Call sketchSnapshot() BEFORE an action that changes segments (drawing a
-      // line, rect, circle, arc, spline, or erasing). Undo/redo swap between the
-      // saved segment states so Ctrl+Z rolls back one drawn element at a time.
       function cloneSegments(segs) {
-        return segs.map(s => ({ p1: s.p1.clone(), p2: s.p2.clone() }));
+        return segs.map(s => { const n = { p1: s.p1.clone(), p2: s.p2.clone() }; if (s.c) n.c = s.c; return n; });
       }
       function sketchSnapshot() {
         activeSketch.undoStack.push(cloneSegments(activeSketch.segments));
         if (activeSketch.undoStack.length > 60) activeSketch.undoStack.shift();
         activeSketch.redoStack.length = 0;   // a new action clears the redo branch
       }
-      function sketchUndo() {
-        if (activeSketch.undoStack.length === 0) { banner("Nothing to undo in this sketch."); return; }
-        activeSketch.redoStack.push(cloneSegments(activeSketch.segments));
-        activeSketch.segments = activeSketch.undoStack.pop();
-        activeSketch.tempPoints = []; activeSketch.arcStage = 0;
-        renderSegments(); hideDimOverlay();
-        banner("Undo (sketch)");
+      function sketchStep(from, to, word) {
+        if (!from.length) { banner(`Nothing to ${word} in this sketch.`); return; }
+        to.push(cloneSegments(activeSketch.segments));
+        activeSketch.segments = from.pop();
+        resetSketchInput(); banner(word === 'undo' ? 'Undo (sketch)' : 'Redo (sketch)');
       }
-      function sketchRedo() {
-        if (activeSketch.redoStack.length === 0) { banner("Nothing to redo in this sketch."); return; }
-        activeSketch.undoStack.push(cloneSegments(activeSketch.segments));
-        activeSketch.segments = activeSketch.redoStack.pop();
-        activeSketch.tempPoints = []; activeSketch.arcStage = 0;
-        renderSegments(); hideDimOverlay();
-        banner("Redo (sketch)");
-      }
+      const sketchUndo = () => sketchStep(activeSketch.undoStack, activeSketch.redoStack, 'undo');
+      const sketchRedo = () => sketchStep(activeSketch.redoStack, activeSketch.undoStack, 'redo');
       function clearSketchHistory() {
         activeSketch.undoStack.length = 0;
         activeSketch.redoStack.length = 0;
       }
+      function resetSketchInput() {
+        activeSketch.tempPoints = []; activeSketch.arcStage = 0; activeSketch.drag = null; activeSketch.isSnapped = false;
+        renderSegments(); hideDimOverlay();
+      }
+      // Stop the line or curve being drawn. A curve is kept as drawn so far.
+      function finishSketchPath() {
+        const t = activeSketch.tempPoints;
+        if (activeSketch.tool === 'spline' && t.length >= 2) {
+          sketchSnapshot(); addSketchPath(smoothCurve(t), true); splitAllIntersections();
+        }
+        const was = t.length > 0; resetSketchInput();
+        return was;
+      }
+      function setSketchTool(tool) {
+        finishSketchPath();
+        activeSketch.tool = tool;
+        document.querySelectorAll('.bld-sketch-tool').forEach(b => b.classList.toggle('active', b.dataset.stool === tool));
+        const opt = document.getElementById('sk-round-opts'); if (opt) opt.style.display = tool === 'fillet' ? '' : 'none';
+        renderSegments();
+        banner(SKETCH_TIPS[tool] || '');
+      }
+      const SKETCH_TIPS = {
+        line: 'Line — tap each point. Tap the first point again to close the shape, or press Done.',
+        arc3: 'Arc — tap the start, then the end, then a point the arc should pass through.',
+        spline: 'Curve — tap points along the way, then double-tap or press Done.',
+        rect: 'Rectangle — tap one corner, then the opposite one.',
+        circle: 'Circle — tap the centre, then the edge.',
+        fillet: 'Round corner — set the radius, then tap a corner.',
+        move: 'Move — drag a point, or drag a line or curve to shift it.',
+        erase: 'Trim — tap a line or curve to remove it, up to where it meets another.'
+      };
 
       function handleSketchDown() {
-        let pt = getSketchPt2D(); if(!pt) return;
-        const tool = activeSketch.tool;
+        let pt = getSketchPt2D(); if (!pt) return;
+        activeSketch.liveCursor = pt.clone();
+        const tool = activeSketch.tool, tmp = activeSketch.tempPoints;
+        if (!tool) { banner('Choose a drawing tool first.'); return; }
 
         if (tool === 'erase') {
-          let bestIdx = -1, minDist = 3.0;
-          activeSketch.segments.forEach((seg, idx) => {
-            let d = distanceToSegment(pt, seg.p1, seg.p2);
-            if (d < minDist) { minDist = d; bestIdx = idx; }
-          });
-          if (bestIdx !== -1) {
-            sketchSnapshot();
-            activeSketch.segments.splice(bestIdx, 1);
-            renderSegments(); banner("Segment erased.");
-          }
-          return;
+          const piece = new Set(sketchPiece(nearestSegment(pt)));
+          if (!piece.size) return;
+          sketchSnapshot();
+          activeSketch.segments = activeSketch.segments.filter((_, i) => !piece.has(i));
+          renderSegments(); return;
         }
+        if (tool === 'fillet') { filletCornerAt(pt); return; }
+        if (tool === 'move') { startSketchDrag(pt); return; }
 
-        if (tool === 'fillet') {
-          filletCornerAt(pt);
-          return;
-        }
-
-        pt = snapPoint(pt);
-
-        if (tool === 'arc3') {
-          if (activeSketch.arcStage === 0) {
-            activeSketch.tempPoints = [pt.clone()];
-            activeSketch.arcStage = 1;
-            banner("Arc Stage 1: Point 1 fixed. Click destination endpoint.");
-          } 
-          else if (activeSketch.arcStage === 1) {
-            activeSketch.tempPoints.push(pt.clone());
-            activeSketch.arcStage = 2;
-            banner("Arc Stage 2: Target fixed. Move mouse to bend curve geometry, then click to bake.");
-          } 
-          else if (activeSketch.arcStage === 2) {
-            let pStart = activeSketch.tempPoints[0];
-            let pEnd = activeSketch.tempPoints[1];
-            let pCtrl = pt.clone();
-            
-            sketchSnapshot();
-            let cv = new THREE.QuadraticBezierCurve(pStart, pCtrl, pEnd);
-            let pts = cv.getPoints(24);
-            for(let i=0; i<pts.length-1; i++) injectRawSegment(pts[i], pts[i+1]);
-            
-            splitAllIntersections();
-            
-            activeSketch.tempPoints = [pEnd.clone()];
-            activeSketch.arcStage = 1; 
-            banner("Arc profile successfully generated.");
+        pt = constrainSketchPt(snapPoint(pt));
+        if (tool === 'line') {
+          if (!tmp.length) { activeSketch.tempPoints = [pt]; activeSketch.pathStart = pt.clone(); focusDimEntry(); }
+          else {
+            const last = tmp[tmp.length - 1];
+            if (last.distanceTo(pt) < 1e-3) { finishSketchPath(); return; }   // second tap of a double-tap
+            sketchSnapshot(); injectRawSegment(last, pt); splitAllIntersections();
+            if (pt.distanceTo(activeSketch.pathStart) < 1e-3) { resetSketchInput(); banner('Shape closed.'); return; }
+            activeSketch.tempPoints = [pt]; focusDimEntry();
           }
-          renderSegments(pt);
-          return;
-        }
-
-        if (tool === 'line' || tool === 'spline') {
-          activeSketch.tempPoints.push(pt);
-          if (tool === 'line' && activeSketch.tempPoints.length >= 2) {
-            let len = activeSketch.tempPoints.length;
-            sketchSnapshot();
-            injectRawSegment(activeSketch.tempPoints[len-2], activeSketch.tempPoints[len-1]);
-            activeSketch.tempPoints = [activeSketch.tempPoints[len-1]];
-            splitAllIntersections();
+        } else if (tool === 'spline') {
+          if (tmp.length && tmp[tmp.length - 1].distanceTo(pt) < 1e-3) { finishSketchPath(); return; }
+          tmp.push(pt);
+          if (tmp.length > 3 && pt.distanceTo(tmp[0]) < 1e-3) { finishSketchPath(); banner('Curve closed.'); return; }
+        } else if (tool === 'arc3') {
+          if (tmp.length && tmp[tmp.length - 1].distanceTo(pt) < 1e-3) return;
+          tmp.push(pt); activeSketch.arcStage = tmp.length;
+          if (tmp.length === 3) {
+            sketchSnapshot(); addSketchPath(arcThrough(tmp[0], tmp[2], tmp[1]).pts, true); splitAllIntersections();
+            activeSketch.tempPoints = []; activeSketch.arcStage = 0; hideDimOverlay();
           }
-          if (tool === 'line' && activeSketch.tempPoints.length === 1) focusDimEntry();
-        } 
-        else if (tool === 'rect') {
-          // Second corner: apply aspect-lock (square) if Shift is held or the toggle is on.
-          if (activeSketch.tempPoints.length === 1 && (shiftHeld || aspectLock3D)) {
-            pt = squareSketchPt(activeSketch.tempPoints[0], pt);
-          }
-          activeSketch.tempPoints.push(pt);
-          if (activeSketch.tempPoints.length === 1) { focusDimEntry(); }
-          else if (activeSketch.tempPoints.length === 2) {
-            buildRect(activeSketch.tempPoints[0], activeSketch.tempPoints[1]);
-            activeSketch.tempPoints = [];
-            hideDimOverlay();
-          }
-        } 
-        else if (tool === 'circle') {
-          activeSketch.tempPoints.push(pt);
-          if (activeSketch.tempPoints.length === 1) { focusDimEntry(); }
-          else if (activeSketch.tempPoints.length === 2) {
-            buildCircle(activeSketch.tempPoints[0], activeSketch.tempPoints[0].distanceTo(activeSketch.tempPoints[1]));
-            activeSketch.tempPoints = [];
-            hideDimOverlay();
+        } else if (tool === 'rect' || tool === 'circle') {
+          if (!tmp.length) { tmp.push(pt); focusDimEntry(); }
+          else {
+            tool === 'rect' ? buildRect(tmp[0], pt) : buildCircle(tmp[0], tmp[0].distanceTo(pt));
+            activeSketch.tempPoints = []; hideDimOverlay();
           }
         }
         renderSegments(pt);
       }
+      function constrainSketchPt(pt) {
+        return activeSketch.tool === 'rect' && activeSketch.tempPoints.length === 1 && (shiftHeld || aspectLock3D) ? squareSketchPt(activeSketch.tempPoints[0], pt) : pt;
+      }
+
+      // Drag a point (and whatever joins it), or a whole line or curve.
+      function startSketchDrag(pt) {
+        const segs = activeSketch.segments, v = nearestCorner(pt), eps = 0.006;
+        const ends = [];
+        if (v) {
+          segs.forEach((s, i) => ['p1', 'p2'].forEach(k => { if (s[k].distanceTo(v) < eps) ends.push(s.c ? { curve: sketchPiece(i), k: [i, k] } : { i, k }); }));
+        } else {
+          const i = nearestSegment(pt); if (i < 0) return;
+          const pts = []; sketchPiece(i).forEach(j => pts.push(segs[j].p1, segs[j].p2));
+          segs.forEach((s, j) => ['p1', 'p2'].forEach(k => { if (pts.some(p => p.distanceTo(s[k]) < eps)) ends.push({ i: j, k }); }));
+        }
+        activeSketch.drag = { from: (v || pt).clone(), orig: cloneSegments(segs), ends, moved: false, point: !!v };
+      }
+      function moveSketchDrag(pt) {
+        const d = activeSketch.drag;
+        if (!d.moved) { if (pt.distanceTo(d.from) < 2 * sketchPx()) return; sketchSnapshot(); d.moved = true; }
+        const by = pt.clone().sub(d.from), segs = cloneSegments(d.orig);
+        d.ends.forEach(e => {
+          if (!e.curve) { segs[e.i][e.k].add(by); return; }
+          // the end of a curve: turn and stretch it about its other end
+          const all = []; e.curve.forEach(j => all.push(d.orig[j].p1, d.orig[j].p2));
+          const other = all.reduce((m, p) => p.distanceTo(d.from) > m.distanceTo(d.from) ? p : m), g = sketchGraph(e.curve.map(j => d.orig[j]));
+          const tip = g.pts.filter((p, i) => g.at[i].length === 1 && p.distanceTo(d.from) > 0.01)[0] || other;
+          const a = d.from.clone().sub(tip), b = pt.clone().sub(tip), L = a.lengthSq() || 1, re = a.dot(b) / L, im = (a.x * b.y - a.y * b.x) / L;
+          e.curve.forEach(j => ['p1', 'p2'].forEach(k => { const q = d.orig[j][k].clone().sub(tip); segs[j][k].set(tip.x + q.x * re - q.y * im, tip.y + q.x * im + q.y * re); }));
+        });
+        activeSketch.segments = segs;
+      }
+      function handleSketchUp() {
+        const d = activeSketch.drag; if (!d) return;
+        activeSketch.drag = null;
+        if (d.moved) { splitAllIntersections(); }
+        renderSegments();
+      }
 
       // Reusable geometry builders (shared by drag-to-size and typed entry).
-      function buildRect(corner, opposite) {
+      function buildRect(n0, n1) {
+        if (Math.abs(n0.x - n1.x) < 1e-3 || Math.abs(n0.y - n1.y) < 1e-3) return;
         sketchSnapshot();
-        const n0 = corner, n1 = opposite;
-        const tr = new THREE.Vector2(n1.x, n0.y), bl = new THREE.Vector2(n0.x, n1.y);
-        injectRawSegment(n0, tr); injectRawSegment(tr, n1); injectRawSegment(n1, bl); injectRawSegment(bl, n0);
+        addSketchPath([n0, new THREE.Vector2(n1.x, n0.y), n1, new THREE.Vector2(n0.x, n1.y), n0]);
         splitAllIntersections();
       }
       function buildCircle(center, radius) {
         if (radius < 1e-3) return;
-        sketchSnapshot();
-        const steps = 48; let lastPt = new THREE.Vector2(center.x + radius, center.y);
-        for (let i = 1; i <= steps; i++) {
-          const ang = (i / steps) * Math.PI * 2;
-          const nextPt = new THREE.Vector2(center.x + Math.cos(ang)*radius, center.y + Math.sin(ang)*radius);
-          injectRawSegment(lastPt, nextPt); lastPt = nextPt;
-        }
-        splitAllIntersections();
+        sketchSnapshot(); addSketchPath(circlePoints(center, radius), true); splitAllIntersections();
       }
 
       // Force a sketch point to make a square relative to the anchor (equal |dx|,|dy|),
@@ -7458,12 +8729,11 @@
         return new THREE.Vector2(anchor.x + Math.sign(dx || 1) * s, anchor.y + Math.sign(dy || 1) * s);
       }
       function handleSketchMove() {
-        let pt = getSketchPt2D(); if(!pt) return;
-        pt = snapPoint(pt);
-        // Aspect-lock: while drawing a rectangle with Shift (or the toggle), keep it square.
-        if (activeSketch.tool === 'rect' && activeSketch.tempPoints.length === 1 && (shiftHeld || aspectLock3D)) {
-          pt = squareSketchPt(activeSketch.tempPoints[0], pt);
-        }
+        let pt = getSketchPt2D(); if (!pt) return;
+        activeSketch.liveCursor = pt.clone();
+        if (activeSketch.drag) { moveSketchDrag(activeSketch.drag.point ? snapPoint(pt, true) : pt); renderSegments(pt); return; }
+        if (!activeSketch.tool) return;
+        if (!['erase', 'move', 'fillet'].includes(activeSketch.tool)) pt = constrainSketchPt(snapPoint(pt));
         renderSegments(pt);
         updateDimOverlay(pt);
       }
@@ -7484,7 +8754,7 @@
         const drawingLine   = (tool === 'line'   && started);
         const drawingCircle = (tool === 'circle' && started);
         const drawingRect   = (tool === 'rect'   && started);
-        const drawingArc    = (tool === 'arc3'   && activeSketch.arcStage === 1);
+        const drawingArc    = (tool === 'arc3'   && started);
 
         if (!(drawingLine || drawingCircle || drawingRect || drawingArc)) { box.classList.remove('show'); setViewBadgeSketch(null); return; }
 
@@ -7509,13 +8779,14 @@
           if (document.activeElement !== input) input.value = r.toFixed(1);
           setViewBadgeSketch(`r ${r.toFixed(1)} mm · ⌀ ${(r*2).toFixed(1)} mm`);
         } else {
-          lead.textContent = drawingArc ? 'Radius' : 'Len';
-          const from = drawingArc ? anchor : activeSketch.tempPoints[activeSketch.tempPoints.length - 1];
-          const len = from.distanceTo(cursor);
+          const arc = drawingArc && activeSketch.tempPoints.length === 2 ? arcThrough(anchor, cursor, activeSketch.tempPoints[1]) : null;
+          lead.textContent = arc ? 'Radius' : 'Length';
+          const from = activeSketch.tempPoints[activeSketch.tempPoints.length - 1];
+          const len = arc ? arc.r : from.distanceTo(cursor);
           if (document.activeElement !== input) input.value = len.toFixed(1);
           // For a running polyline, also show the total length drawn so far.
           if (drawingArc) {
-            setViewBadgeSketch(`r ${len.toFixed(1)} mm`);
+            setViewBadgeSketch(arc ? (isFinite(len) ? `r ${len.toFixed(1)} mm` : 'straight') : `${len.toFixed(1)} mm`);
           } else {
             const total = sketchPathLength() + len;
             setViewBadgeSketch(activeSketch.tempPoints.length > 1
@@ -7579,6 +8850,18 @@
         const anchor = activeSketch.tempPoints[0];
         const cursor = activeSketch.liveCursor || getSketchPt2D() || new THREE.Vector2(anchor.x + 1, anchor.y);
 
+        if (tool === 'arc3') {                     // typed radius (or the straight-line length first)
+          const val = parseFloat(input.value), t = activeSketch.tempPoints; if (isNaN(val) || val <= 0) return;
+          if (t.length === 1) { const d = cursor.clone().sub(t[0]); t.push(t[0].clone().addScaledVector(d.length() < 1e-6 ? new THREE.Vector2(1, 0) : d.normalize(), val)); activeSketch.arcStage = 2; renderSegments(cursor); focusDimEntry(); return; }
+          const half = t[0].distanceTo(t[1]) / 2;
+          if (val < half) { banner(`The radius has to be at least ${half.toFixed(1)} mm to reach both ends.`); return; }
+          const mid = t[0].clone().add(t[1]).multiplyScalar(0.5), d = t[1].clone().sub(t[0]).normalize(), n = new THREE.Vector2(-d.y, d.x);
+          if (cursor.clone().sub(mid).dot(n) < 0) n.negate();
+          const far = cursor.distanceTo(mid) > val, rise = far ? val + Math.sqrt(val * val - half * half) : val - Math.sqrt(val * val - half * half);
+          sketchSnapshot(); addSketchPath(arcThrough(t[0], mid.addScaledVector(n, rise), t[1]).pts, true); splitAllIntersections();
+          resetSketchInput(); banner(`Arc: radius ${val.toFixed(1)} mm`);
+          return;
+        }
         if (tool === 'line') {
           const val = parseFloat(input.value);
           if (isNaN(val) || val <= 0) return;
@@ -7624,152 +8907,114 @@
         return p.distanceTo(new THREE.Vector2(a.x + l * (b.x - a.x), a.y + l * (b.y - a.y)));
       }
 
+      // Draw the sketch: closed areas are tinted, loose ends are flagged, and the
+      // piece under the pointer lights up for Trim and Move.
       function renderSegments(cursor = null) {
-        while(activeSketch.visualizerGroup.children.length > 0) { activeSketch.visualizerGroup.remove(activeSketch.visualizerGroup.children[0]); }
-        
-        const matLine = new THREE.LineBasicMaterial({ color: 0x2dd4a0, linewidth: 2, depthTest: false });
-        const matTemp = new THREE.LineBasicMaterial({ color: 0xa8ff78, linewidth: 1, transparent: true, opacity: 0.6, depthTest: false });
-        const nodeGeo = new THREE.CircleGeometry(0.35, 16);
-        const matNode = new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false });
-
-        activeSketch.segments.forEach(seg => {
-          let geo = new THREE.BufferGeometry().setFromPoints([pt3D(seg.p1.x, seg.p1.y), pt3D(seg.p2.x, seg.p2.y)]);
-          activeSketch.visualizerGroup.add(new THREE.Line(geo, matLine));
-          let n1 = new THREE.Mesh(nodeGeo, matNode); n1.position.copy(pt3D(seg.p1.x, seg.p1.y)); activeSketch.visualizerGroup.add(n1);
-          let n2 = new THREE.Mesh(nodeGeo, matNode); n2.position.copy(pt3D(seg.p2.x, seg.p2.y)); activeSketch.visualizerGroup.add(n2);
-        });
-
-        if (cursor) {
-          let cColor = activeSketch.isSnapped ? 0xff0055 : 0x3d8ef5;
-          let cSize = activeSketch.isSnapped ? 0.7 : 0.4;
-          let cursorIndicator = new THREE.Mesh(new THREE.CircleGeometry(cSize, 16), new THREE.MeshBasicMaterial({ color: cColor, depthTest: false }));
-          cursorIndicator.position.copy(pt3D(cursor.x, cursor.y));
-          activeSketch.visualizerGroup.add(cursorIndicator);
-        }
-
-        if (cursor && activeSketch.tempPoints.length > 0) {
-          let last = activeSketch.tempPoints[activeSketch.tempPoints.length - 1];
-          let tool = activeSketch.tool;
-          let tPts = [];
-
-          if (tool === 'line') { tPts = [pt3D(last.x, last.y), pt3D(cursor.x, cursor.y)]; } 
-          else if (tool === 'rect') {
-            let n0 = activeSketch.tempPoints[0];
-            tPts = [pt3D(n0.x, n0.y), pt3D(cursor.x, n0.y), pt3D(cursor.x, cursor.y), pt3D(n0.x, cursor.y), pt3D(n0.x, n0.y)];
-          } 
-          else if (tool === 'circle') {
-            let n0 = activeSketch.tempPoints[0]; let r = n0.distanceTo(cursor);
-            for(let i=0; i<=32; i++) { let a=(i/32)*Math.PI*2; tPts.push(pt3D(n0.x+Math.cos(a)*r, n0.y+Math.sin(a)*r)); }
-          } 
-          else if (tool === 'arc3') {
-            if (activeSketch.arcStage === 1) { 
-              tPts = [pt3D(activeSketch.tempPoints[0].x, activeSketch.tempPoints[0].y), pt3D(cursor.x, cursor.y)]; 
-            } 
-            else if (activeSketch.arcStage === 2) {
-              let pA = activeSketch.tempPoints[0];
-              let pB = activeSketch.tempPoints[1];
-              let pC = cursor;
-              
-              let cv = new THREE.QuadraticBezierCurve(pA, pC, pB);
-              cv.getPoints(30).forEach(p => tPts.push(pt3D(p.x, p.y)));
-            }
-          }
-          else if (tool === 'spline') {
-            let arr = [...activeSketch.tempPoints, cursor];
-            if(arr.length >= 2) {
-              let cv = new THREE.SplineCurve(arr);
-              cv.getPoints(40).forEach(p => tPts.push(pt3D(p.x, p.y)));
-            }
-          }
-
-          if (tPts.length > 0) activeSketch.visualizerGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(tPts), matTemp));
-        }
-      }
-
-      function extractClosedShapes() {
-        let loops = [];
-        let segments = activeSketch.segments.map(s => ({ p1: s.p1.clone(), p2: s.p2.clone(), used: false }));
-        
-        const getConnectedSegment = (pt) => {
-          for (let s of segments) {
-            if (s.used) continue;
-            if (pt.distanceTo(s.p1) < 1e-2) { s.used = true; return { nextPt: s.p2, seg: s }; }
-            if (pt.distanceTo(s.p2) < 1e-2) { s.used = true; return { nextPt: s.p1, seg: s }; }
-          }
-          return null;
+        const g = activeSketch.visualizerGroup, tool = activeSketch.tool, segs = activeSketch.segments; emptyGroup(g);
+        if (window.invalidate3D) window.invalidate3D();
+        const px = sketchPx(), w3 = (p) => pt3D(p.x, p.y);
+        const flat = (pts, o) => { const a = []; for (let i = 0; i + 1 < pts.length; i++) { const p = w3(pts[i]), q = w3(pts[i + 1]); a.push(p.x, p.y, p.z, q.x, q.y, q.z); } if (a.length) g.add(fatLines(a, Object.assign({ onTop: true }, o))); };
+        const many = (list, o) => { const a = []; list.forEach(s => { const p = w3(s.p1), q = w3(s.p2); a.push(p.x, p.y, p.z, q.x, q.y, q.z); }); if (a.length) g.add(fatLines(a, Object.assign({ onTop: true }, o))); };
+        const basis = new THREE.Matrix4().makeBasis(activeSketch.u, activeSketch.v, activeSketch.n);
+        const dot = (p, sizePx, color, sides) => {
+          const m = new THREE.Mesh(new THREE.CircleGeometry(sizePx * px, sides || 20, sides === 4 ? Math.PI / 4 : sides === 3 ? Math.PI / 2 : 0), new THREE.MeshBasicMaterial({ color, depthTest: false, side: THREE.DoubleSide, transparent: true }));
+          m.userData.ownMaterial = true; m.quaternion.setFromRotationMatrix(basis); m.position.copy(w3(p)); m.renderOrder = 998; m.raycast = () => {}; g.add(m);
         };
 
-        for (let i = 0; i < segments.length; i++) {
-          if (segments[i].used) continue;
-          let currentLoop = [segments[i].p1];
-          segments[i].used = true;
-          let next = segments[i].p2;
-          let active = true; let closed = false;
+        const info = segs.length < 6000 ? sketchRegions(segs) : { shapes: [], openEnds: [], holes: 0 };
+        activeSketch.closed = info.shapes.length;
+        info.shapes.forEach(sh => {
+          const m = new THREE.Mesh(new THREE.ShapeGeometry(sh), new THREE.MeshBasicMaterial({ color: 0x2dd4a0, transparent: true, opacity: .16, depthTest: false, side: THREE.DoubleSide }));
+          m.userData.ownMaterial = true; m.quaternion.setFromRotationMatrix(basis); m.position.copy(activeSketch.origin); m.renderOrder = 985; m.raycast = () => {}; g.add(m);
+        });
+        const hot = new Set(cursor && !activeSketch.drag && (tool === 'erase' || (tool === 'move' && !nearestCorner(cursor))) ? sketchPiece(nearestSegment(cursor)) : []);
+        many(segs.filter((_, i) => !hot.has(i)), { color: 0x35e0ab, width: 2.8 });
+        many(segs.filter((_, i) => hot.has(i)), { color: tool === 'erase' ? 0xff5d5d : 0xffd166, width: 4.2, order: 995 });
+        const graph = sketchGraph(segs);
+        graph.pts.forEach((p, i) => { if (graph.at[i].length !== 1 && isSketchNode(graph, i)) dot(p, 3.2, 0xffffff); });
+        info.openEnds.forEach(p => { dot(p, 5.5, 0xff8a2b); dot(p, 2.4, 0x14181e); });
 
-          while (active) {
-            currentLoop.push(next);
-            let edge = getConnectedSegment(next);
-            if (edge) {
-              next = edge.nextPt;
-              if (next.distanceTo(currentLoop[0]) < 1e-2) { closed = true; active = false; }
-            } else active = false;
-          }
+        const st = document.getElementById('t3-sketch-info');
+        if (st) st.textContent = !segs.length ? 'Draw a closed shape' : info.openEnds.length ? `${info.openEnds.length} loose end${info.openEnds.length > 1 ? 's' : ''} (orange)` : info.shapes.length ? `${info.shapes.length} closed shape${info.shapes.length > 1 ? 's' : ''}${info.holes ? `, ${info.holes} hole${info.holes > 1 ? 's' : ''}` : ''}` : '';
+        const fin = document.getElementById('t3-sketch-finish'); if (fin) fin.disabled = !info.shapes.length;
+        const done = document.getElementById('t3-sketch-done'); if (done) done.style.display = activeSketch.tempPoints.length ? '' : 'none';
+        if (!cursor) return;
 
-          if (closed && currentLoop.length >= 3) {
-            let shape = new THREE.Shape();
-            shape.moveTo(currentLoop[0].x, currentLoop[0].y);
-            for (let k = 1; k < currentLoop.length; k++) { shape.lineTo(currentLoop[k].x, currentLoop[k].y); }
-            loops.push(shape);
-          }
+        const t = activeSketch.tempPoints, o = { color: 0xd6ff8a, width: 2.2, opacity: .95, order: 994 };
+        if (tool === 'fillet') {
+          const v = nearestCorner(cursor), c = v && sketchCorner(v, sketchSize());
+          if (c && c.fits) flat(c.arc, { color: 0xffd166, width: 3.6 }); else if (c) dot(v, 7, 0xff5d5d);
+          return;
         }
-        return loops;
+        if (tool === 'move') { const v = nearestCorner(cursor); if (v) dot(v, 7, 0xffd166); return; }
+        if (tool === 'erase') return;
+        if (t.length) {
+          const last = t[t.length - 1];
+          if (activeSketch.guide) flat([activeSketch.guide.from, cursor.clone().addScaledVector(activeSketch.guide.dir, 60 * px)], { color: 0x5aa9ff, width: 1.2, opacity: .7 });
+          if (tool === 'line') flat([last, cursor], o);
+          else if (tool === 'rect') flat([t[0], new THREE.Vector2(cursor.x, t[0].y), cursor, new THREE.Vector2(t[0].x, cursor.y), t[0]], o);
+          else if (tool === 'circle') flat(circlePoints(t[0], Math.max(1e-3, t[0].distanceTo(cursor))), o);
+          else if (tool === 'arc3') flat(t.length === 2 ? arcThrough(t[0], cursor, t[1]).pts : [t[0], cursor], o);
+          else if (tool === 'spline') flat(smoothCurve([...t, cursor]), o);
+          t.forEach(p => dot(p, 4, 0xd6ff8a));
+        }
+        // the marker's shape says what it has snapped to
+        const k = activeSketch.isSnapped && activeSketch.snapKind;
+        dot(cursor, k ? 6 : 3.5, k ? 0xff4d8d : 0x5aa9ff, k === 'end' ? 4 : k === 'middle' ? 3 : 20);
+      }
+
+      function extractClosedShapes() { return sketchRegions(activeSketch.segments).shapes; }
+
+      // The on-screen form of a baked sketch: a translucent face and outline per
+      // closed loop. Used when baking, and when a saved scene is reopened.
+      function buildSketchGroup(data) {
+        const group = new THREE.Group();
+        data.shapes.forEach(shape => {
+          const face = new THREE.ShapeGeometry(shape);
+          face.applyMatrix4(data.projectionMatrix);
+          group.add(
+            new THREE.Mesh(face, new THREE.MeshStandardMaterial({ color: 0xa8ff78, roughness: 0.4, side: THREE.DoubleSide, transparent: true, opacity: 0.3 })),
+            new THREE.LineSegments(new THREE.EdgesGeometry(face), new THREE.LineBasicMaterial({ color: 0x2dd4a0 })));
+        });
+        group.userData = data;
+        // Put the group's origin on the shape (not the plane centre) so the
+        // move/scale/rotate gizmo appears on the geometry.
+        recenterSketchGroup(group);
+        return group;
       }
 
       function bakeSketch() {
+        finishSketchPath();
         let loops = extractClosedShapes();
-        if (loops.length === 0) return banner("⚠️ Extrusion Guard: No airtight loop discovered.");
+        if (loops.length === 0) return banner('There\'s no closed shape yet — join up the ends marked in orange.');
 
         sketchLayerCount++;
-        let bakeGroup = new THREE.Group();
-        
         const tf = new THREE.Matrix4().makeBasis(activeSketch.u, activeSketch.v, activeSketch.n).setPosition(activeSketch.origin);
 
-        loops.forEach(ts => {
-          let sGeo = new THREE.ShapeGeometry(ts);
-          sGeo.applyMatrix4(tf); 
-          
-          let m = new THREE.Mesh(sGeo, new THREE.MeshStandardMaterial({color:0xa8ff78, roughness: 0.4, side:THREE.DoubleSide, transparent:true, opacity:0.3}));
-          let eGeo = new THREE.EdgesGeometry(sGeo);
-          let l = new THREE.LineSegments(eGeo, new THREE.LineBasicMaterial({color:0x2dd4a0}));
-          bakeGroup.add(m); bakeGroup.add(l);
-        });
-
-        bakeGroup.userData = {
+        const bakeGroup = buildSketchGroup({
           isSketch: true,
           shapes: loops,
           projectionMatrix: tf.clone(),
           // Everything needed to re-open this sketch for editing later:
-          segments: activeSketch.segments.map(s => ({ p1: s.p1.clone(), p2: s.p2.clone() })),
+          segments: cloneSegments(activeSketch.segments),
           planeOrigin: activeSketch.origin.clone(),
           planeU: activeSketch.u.clone(),
           planeV: activeSketch.v.clone(),
           planeN: activeSketch.n.clone()
-        };
+        });
         bakeGroup.name = `Sketch Layer ${sketchLayerCount}`;
-
-        // Put the group's origin on the shape (not the plane centre) so the
-        // move/scale/rotate gizmo appears on the geometry.
-        recenterSketchGroup(bakeGroup);
-
         scene.add(bakeGroup); objects.push(bakeGroup);
         activeSketch.gridVisual.visible = false;
-        while(activeSketch.visualizerGroup.children.length>0) activeSketch.visualizerGroup.remove(activeSketch.visualizerGroup.children[0]);
+        emptyGroup(activeSketch.visualizerGroup);
         document.getElementById('sketch-tools').style.display = 'none';
         currentMode = 'select';
         activeSketch.arcStage = 0;
         
-        saveHistory(); updateStatus();
-        banner(`Baked ${loops.length} profiles cleanly to absolute World Space.`);
+        activeSketch.segments = [];
+        saveHistory('Finished sketch'); updateStatus();
+        // Pulling it into a solid is nearly always the next step.
+        setActiveTool('pushpull'); selectOnly(bakeGroup); updateStatus(); updateFloatingHUD();
+        banner('Sketch finished. Set a distance and press Apply to make it solid.');
       }
 
       // Reopen a previously baked sketch layer for editing: restore its plane and
@@ -7794,9 +9039,10 @@
         activeSketch.gridVisual.visible = true;
 
         // Restore the segments to edit.
-        activeSketch.segments = grp.userData.segments.map(s => ({ p1: s.p1.clone(), p2: s.p2.clone() }));
+        activeSketch.segments = cloneSegments(grp.userData.segments);
         activeSketch.tempPoints = []; activeSketch.arcStage = 0; activeSketch.tool = null;
         clearSketchHistory();
+        document.getElementById('floating-hud').style.display = 'flex';
 
         // Remove the old baked layer (the edit replaces it on re-bake).
         detachGroupPivot && detachGroupPivot();
@@ -7807,9 +9053,9 @@
         currentMode = 'sketching';
         transformControl.detach();
         document.getElementById('sketch-tools').style.display = 'block';
-        renderSegments();
         saveHistory(); updateStatus();
-        banner("Editing sketch — adjust it, then Bake closed loops again.");
+        setSketchTool('move');
+        banner('Editing the sketch — drag points to adjust it, then press Finish.');
       }
 
       // ── Direct face push/pull ────────────────────────────────────────────
@@ -8118,7 +9364,7 @@
         const sketches = objects.filter(o => o.userData.isSketch);
         
         if (sketches.length === 0) {
-          list.innerHTML = `<div class="empty-note">No sketches baked yet.</div>`;
+          list.innerHTML = `<div class="empty-note">Nothing drawn yet.</div>`;
           return;
         }
 
@@ -8173,7 +9419,7 @@
         const divisions = Math.max(10, Math.round(size / 10));
         scene.remove(grid);
         grid.geometry.dispose(); grid.material.dispose();
-        grid = new THREE.GridHelper(size, divisions, 0xc2895f, 0x262b34);
+        grid = new THREE.GridHelper(size, divisions, 0x7d5a44, 0x3d3530);
         grid.rotation.x = Math.PI / 2;
         grid.material.opacity = 0.5; grid.material.transparent = true;
         scene.add(grid);
@@ -8195,41 +9441,101 @@
         if (targetSize > currentGridSize) rebuildGrid(targetSize);
       }
 
-      // ── Session autosave / crash recovery ────────────────────────────────
-      // Serialise the current objects (geometry + transform + colour) into
-      // localStorage every few seconds and after edits, so an accidental close or
-      // crash doesn't lose work. Restored on next launch if a session is found.
+      // ── Saving scenes ───────────────────────────────────────────────────
+      // One format serves the autosave, named versions and My objects. Meshes are
+      // stored as raw typed arrays, which IndexedDB copies directly — turning
+      // every coordinate into text used to stall the page on dense models.
+      //
+      // Record kinds: a mesh (the default), 'group' (children nested) and 'sketch'
+      // (the drawing itself, so it can still be edited or extruded after loading).
       const SESSION_KEY = 'modelsmith_session_v1';
       let sessionSaveTimer = null;
 
-      function serializeScene() {
-        const out = [];
-        const collect = (o) => {
-          if (!o.geometry || !o.geometry.attributes || !o.geometry.attributes.position) {
-            if (o.children && o.children.length) o.children.forEach(collect);
-            return;
-          }
-          o.updateMatrixWorld(true);
-          const g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry;
-          const pos = g.attributes.position;
-          const col = g.attributes.color;
-          const P = new Float32Array(pos.count * 3);
-          const v = new THREE.Vector3();
-          for (let i = 0; i < pos.count; i++) { v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld); P[i*3]=v.x; P[i*3+1]=v.y; P[i*3+2]=v.z; }
-          let C = null;
-          if (col) { C = new Array(col.count*3); for (let i=0;i<col.count;i++){ C[i*3]=+col.getX(i).toFixed(4); C[i*3+1]=+col.getY(i).toFixed(4); C[i*3+2]=+col.getZ(i).toFixed(4); } }
-          const mat = Array.isArray(o.material) ? o.material[0] : o.material;
-          out.push({
-            p: Array.from(P, x => +x.toFixed(4)),
-            c: C,
-            color: mat && mat.color ? mat.color.getHex() : 0xb0b8c8,
-            vColors: !!(mat && mat.vertexColors),
-            isSketch: !!o.userData.isSketch,
-            name: o.name || ''
-          });
-        };
-        objects.forEach(collect);
+      function serializeScene(list) {
+        return withoutXray(() => (list || objects).map(serializeObject).filter(Boolean));
+      }
+      function serializeObject(o) {
+        o.updateMatrixWorld(true);
+        const rec = { name: o.name || '', label: o.userData.name || '', hidden: !o.visible };
+        if (o.userData.isSketch) {
+          const { msId, ...data } = o.userData;      // ids are per-visit
+          return Object.assign(rec, { kind: 'sketch', m: o.matrixWorld.toArray(), data: encodePlain(data) });
+        }
+        const pos = o.geometry && o.geometry.attributes && o.geometry.attributes.position;
+        if (!pos) {
+          const kids = (o.children || []).map(serializeObject).filter(Boolean);
+          return kids.length ? Object.assign(rec, { kind: 'group', children: kids }) : null;
+        }
+        if (!o.isMesh) return null;
+        const g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry;
+        const mat = Array.isArray(o.material) ? o.material[0] : o.material;
+        return Object.assign(rec, {
+          m: o.matrixWorld.toArray(),
+          p: g.attributes.position.array,
+          c: g.attributes.color ? g.attributes.color.array : null,
+          color: mat && mat.color ? mat.color.getHex() : 0xb0b8c8,
+          vColors: !!(mat && mat.vertexColors),
+          rough: mat && mat.roughness, metal: mat && mat.metalness
+        });
+      }
+
+      // Sketch data holds THREE vectors, matrices and shapes. Tag them so they
+      // come back as the same types rather than as dead plain objects.
+      function encodePlain(v) {
+        if (v == null || typeof v !== 'object') return v;
+        if (v.isVector2 || v.isVector3) return { $v: v.toArray() };
+        if (v.isMatrix4) return { $m: v.toArray() };
+        if (v instanceof THREE.Shape) return { $s: v.toJSON() };
+        if (Array.isArray(v)) return v.map(encodePlain);
+        const out = {};
+        Object.keys(v).forEach(k => { out[k] = encodePlain(v[k]); });
         return out;
+      }
+      function decodePlain(v) {
+        if (v == null || typeof v !== 'object') return v;
+        if (v.$v) return v.$v.length === 2 ? new THREE.Vector2(...v.$v) : new THREE.Vector3(...v.$v);
+        if (v.$m) return new THREE.Matrix4().fromArray(v.$m);
+        if (v.$s) return new THREE.Shape().fromJSON(v.$s);
+        if (Array.isArray(v)) return v.map(decodePlain);
+        const out = {};
+        Object.keys(v).forEach(k => { out[k] = decodePlain(v[k]); });
+        return out;
+      }
+
+      // Rebuild one saved record. Also reads the older format (coordinates as
+      // plain number lists, already in world space, no 'm').
+      function objectFromRecord(rec) {
+        let o;
+        if (rec.kind === 'group') {
+          o = new THREE.Group();
+          o.userData.isGroup = true;
+          const kids = rec.children.map(objectFromRecord);
+          const box = new THREE.Box3();
+          kids.forEach(k => { k.updateMatrixWorld(true); box.expandByObject(k); });
+          if (!box.isEmpty()) box.getCenter(o.position);
+          o.updateMatrixWorld(true);
+          kids.forEach(k => attachKeepWorld(k, o));
+        } else if (rec.kind === 'sketch') {
+          o = buildSketchGroup(decodePlain(rec.data));
+          new THREE.Matrix4().fromArray(rec.m).decompose(o.position, o.quaternion, o.scale);
+        } else {
+          const g = new THREE.BufferGeometry();
+          g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(rec.p), 3));
+          if (rec.c) g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(rec.c), 3));
+          g.computeVertexNormals();
+          o = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+            color: rec.color, vertexColors: !!rec.vColors, side: THREE.DoubleSide,
+            roughness: rec.rough == null ? 0.55 : rec.rough, metalness: rec.metal || 0
+          }));
+          if (rec.m) new THREE.Matrix4().fromArray(rec.m).decompose(o.position, o.quaternion, o.scale);
+          else recenterMeshTransform(o);         // so the gizmo sits on the part, not at the origin
+          o.castShadow = true; o.receiveShadow = true;
+          if (rec.isSketch) o.userData.isSketch = true;
+        }
+        if (rec.name) o.name = rec.name;
+        if (rec.label) o.userData.name = rec.label;
+        o.visible = !rec.hidden;
+        return o;
       }
 
       // Cheap fingerprint of everything serializeScene() would write. The 20-second
@@ -8239,7 +9545,7 @@
       function sessionSignature() {
         let s = objects.length + '|';
         objects.forEach(o => {
-          s += o.uuid + ':' + o.name + ':' + o.matrix.elements.join(',');
+          s += o.uuid + ':' + o.name + ':' + o.visible + ':' + o.matrix.elements.join(',');
           o.traverse(c => {
             const pos = c.geometry && c.geometry.attributes && c.geometry.attributes.position;
             if (!pos) return;
@@ -8258,35 +9564,34 @@
         saveSession();
       }
 
+      // Set once this visit has put something on the plate. Until then an empty
+      // scene means "nothing built yet", not "the user deleted everything", so it
+      // must not wipe a session they haven't recovered (or chose not to, for now).
+      let _sessionTouched = false;
+      let _sessionInfo = null;      // { savedAt, count } of what's stored, for the status line
+
       function saveSession() {
         try {
-          if (!objects.length) {
-            localStorage.removeItem(SESSION_KEY);
-            if (window.Store && Store.available) Store.del(SESSION_KEY).catch(() => {});
-            updateSessionStatus(); return;
-          }
+          if (!objects.length) { if (_sessionTouched) clearSession(); return; }
+          _sessionTouched = true;
           _lastSessionSig = sessionSignature();
-          const data = { v: 1, savedAt: Date.now(), objects: serializeScene() };
-          const json = JSON.stringify(data);
-          // IndexedDB first: it has room for models that localStorage simply could
-          // not hold, which is why dense meshes used to fail to autosave entirely.
+          const data = { v: 2, savedAt: Date.now(), objects: serializeScene() };
+          const done = () => { _sessionInfo = { savedAt: data.savedAt, count: data.objects.length }; updateSessionStatus(); };
           if (window.Store && Store.available) {
-            Store.set(SESSION_KEY, json)
-              .then(() => { localStorage.removeItem(SESSION_KEY); updateSessionStatus(); })
-              .catch(() => {
-                // Fall back so a storage failure never means losing the session.
-                try {
-                  if (json.length <= 4.8 * 1024 * 1024) localStorage.setItem(SESSION_KEY, json);
-                  else banner("⚠️ Model too large to auto-save — export to keep it safe.");
-                } catch (e2) {}
-                updateSessionStatus();
-              });
-            return;
-          }
-          if (json.length > 4.8 * 1024 * 1024) { banner("⚠️ Model too large to auto-save — export to keep it safe."); return; }
-          localStorage.setItem(SESSION_KEY, json);
-          updateSessionStatus();
-        } catch (e) { /* private mode / quota — ignore */ }
+            Store.set(SESSION_KEY, data)
+              .then(() => { localStorage.removeItem(SESSION_KEY); done(); })
+              .catch(() => { if (saveSessionText(data)) done(); });
+          } else if (saveSessionText(data)) done();
+        } catch (e) { console.warn('Autosave failed', e); }
+      }
+      // Last resort when IndexedDB is unavailable: about 5 MB of text.
+      function saveSessionText(data) {
+        const json = JSON.stringify(data, (k, v) => v instanceof Float32Array ? Array.from(v, x => +x.toFixed(4)) : v);
+        try {
+          if (json.length <= 4.8 * 1024 * 1024) { localStorage.setItem(SESSION_KEY, json); return true; }
+        } catch (e) { /* storage full or blocked */ }
+        banner("⚠️ Model too large to auto-save — export to keep it safe.");
+        return false;
       }
 
       function scheduleSessionSave() {
@@ -8298,7 +9603,7 @@
       // pulled into a small cache as soon as it's available and read synchronously
       // from there. localStorage is still checked as a fallback for anyone whose
       // data hasn't migrated yet.
-      let _sessionCache = null, _sessionReady = false;
+      let _sessionCache = null;
       function loadSessionData() {
         if (_sessionCache) return _sessionCache;
         try { const raw = localStorage.getItem(SESSION_KEY); return raw ? JSON.parse(raw) : null; }
@@ -8307,49 +9612,43 @@
       function primeSessionCache() {
         if (!(window.Store && Store.available)) return Promise.resolve(null);
         return Store.get(SESSION_KEY).then(raw => {
-          if (raw) { try { _sessionCache = JSON.parse(raw); } catch (e) {} }
-          _sessionReady = true;
+          // Sessions saved before v1.10 are JSON text; newer ones are objects.
+          try { _sessionCache = typeof raw === 'string' ? JSON.parse(raw) : (raw || null); } catch (e) {}
           return _sessionCache;
-        }).catch(() => { _sessionReady = true; return null; });
+        }).catch(() => null);
       }
 
       function restoreSession(data) {
         if (!data || !data.objects) return;
-        objects.slice().forEach(o => scene.remove(o));
-        objects = []; selected = []; transformControl.detach();
-        data.objects.forEach(rec => {
-          const g = new THREE.BufferGeometry();
-          g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(rec.p), 3));
-          if (rec.c) g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(rec.c), 3));
-          g.computeVertexNormals();
-          const mat = new THREE.MeshStandardMaterial({ color: rec.color, roughness: 0.55, metalness: 0.0, vertexColors: !!rec.vColors, side: THREE.DoubleSide });
-          const mesh = new THREE.Mesh(g, mat);
-          mesh.castShadow = true; mesh.receiveShadow = true;
-          if (rec.name) mesh.name = rec.name;
-          if (rec.isSketch) mesh.userData.isSketch = true;
-          scene.add(mesh); objects.push(mesh);
-        });
+        const loaded = data.objects.map(objectFromRecord);     // build first, so a bad file can't empty the scene
+        xrayClearAll();
+        detachGroupPivot();
+        objects.forEach(o => scene.remove(o));
+        selected = []; transformControl.detach();
+        objects = loaded;
+        objects.forEach(o => scene.add(o));
         historyTimeline = []; historyIndex = -1;
         saveHistory(); updateStatus(); updateFloatingHUD();
         banner(`Recovered your previous session — ${objects.length} object${objects.length!==1?'s':''}.`);
       }
 
       function clearSession() {
+        clearTimeout(sessionSaveTimer);
+        _sessionCache = null; _sessionInfo = null; _lastSessionSig = null;
         try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+        if (window.Store && Store.available) Store.del(SESSION_KEY).catch(() => {});
         updateSessionStatus();
       }
 
       function updateSessionStatus() {
         const el = document.getElementById('session-status');
         if (!el) return;
-        const data = loadSessionData();
-        if (data && data.savedAt) {
-          const secs = Math.round((Date.now() - data.savedAt)/1000);
-          const when = secs < 60 ? 'just now' : secs < 3600 ? `${Math.round(secs/60)} min ago` : `${Math.round(secs/3600)} hr ago`;
-          el.textContent = `Auto-saved ${when} · ${data.objects.length} object${data.objects.length!==1?'s':''}`;
-        } else {
-          el.textContent = 'No auto-saved session yet.';
-        }
+        const d = !_sessionInfo && loadSessionData();
+        const info = _sessionInfo || (d && d.savedAt ? { savedAt: d.savedAt, count: d.objects.length } : null);
+        if (!info) { el.textContent = 'No auto-saved session yet.'; return; }
+        const secs = Math.round((Date.now() - info.savedAt) / 1000);
+        const when = secs < 60 ? 'just now' : secs < 3600 ? `${Math.round(secs/60)} min ago` : `${Math.round(secs/3600)} hr ago`;
+        el.textContent = `Auto-saved ${when} · ${info.count} object${info.count !== 1 ? 's' : ''}`;
       }
 
       // Deep-clone userData for history snapshots WITHOUT destroying THREE.js objects.
@@ -8369,26 +9668,89 @@
         return cloneVal(ud || {});
       }
 
+      // Copy an object and everything under it. Object3D.clone() shares geometry
+      // and materials with the original, so painting one copy would paint both.
+      function deepClone(src, copyGeometry) {
+        const dst = src.clone();
+        const pair = (a, b) => {
+          if (a.geometry) b.geometry = copyGeometry(a.geometry);
+          if (a.material) b.material = Array.isArray(a.material) ? a.material.map(m => m.clone()) : a.material.clone();
+          b.userData = cloneUserData(a.userData);
+          a.children.forEach((c, i) => pair(c, b.children[i]));
+        };
+        pair(src, dst);
+        return dst;
+      }
+
+      // Undo steps share geometry. Copying every vertex of every object at every
+      // step made each edit slower as the scene grew and held up to 60 full copies
+      // in memory; now a mesh is copied only when it has changed since the last
+      // step. Anything that edits vertices must set needsUpdate (it has to anyway,
+      // or the change wouldn't show), which is what bumps the version checked here.
+      const _geoSnaps = new WeakMap();      // live geometry -> { sig, snap }
+      function geometrySignature(g) {
+        const sig = [g.index, g.index && g.index.version];
+        Object.keys(g.attributes).forEach(k => sig.push(k, g.attributes[k], g.attributes[k].version));
+        return sig;
+      }
+      function snapshotGeometry(g) {
+        const sig = geometrySignature(g), had = _geoSnaps.get(g);
+        if (had && had.sig.length === sig.length && had.sig.every((v, i) => v === sig[i])) return had.snap;
+        const snap = g.clone();
+        _geoSnaps.set(g, { sig, snap });
+        return snap;
+      }
+
+      // Run fn with X-ray ghosting lifted, so the blue wireframe look is never
+      // recorded as an object's real material.
+      function withoutXray(fn) {
+        const ghosted = objects.filter(o => _xrayOrig.has(o.uuid));
+        ghosted.forEach(xrayRestore);
+        try { return fn(); } finally { ghosted.forEach(xrayApply); }
+      }
+
+      // Is this live object still exactly what the snapshot recorded? Tells undo
+      // which parts it can leave alone, and saveHistory when there's nothing to save.
+      function sameObject(o, snap) {
+        if (o.type !== snap.type || o.visible !== snap.visible || o.name !== snap.name || o.children.length !== snap.children.length) return false;
+        const near = (a, b) => { const x = a.toArray(), y = b.toArray(); return [0, 1, 2].every(i => Math.abs(x[i] - y[i]) < 1e-5); };
+        if (!near(o.position, snap.position) || !near(o.scale, snap.scale) || Math.abs(o.quaternion.dot(snap.quaternion)) < 1 - 1e-10) return false;
+        if (o.geometry && snapshotGeometry(o.geometry) !== snap.geometry) return false;
+        if (o.material) {
+          const a = [].concat(o.material), b = [].concat(snap.material);
+          if (a.length !== b.length || a.some((m, i) => m.type !== b[i].type || (m.color && !m.color.equals(b[i].color)) ||
+            ['vertexColors', 'opacity', 'transparent', 'wireframe', 'roughness', 'metalness', 'map', 'side'].some(k => m[k] !== b[i][k]))) return false;
+        }
+        try { if (JSON.stringify(encodePlain(o.userData)) !== JSON.stringify(encodePlain(snap.userData))) return false; } catch (e) { return false; }
+        return o.children.every((c, i) => sameObject(c, snap.children[i]));
+      }
+
+      // For things that arrive in a burst, like holding an arrow key: one step for
+      // the lot, recorded when it stops.
+      let _historySoon = null;
+      function saveHistorySoon() { clearTimeout(_historySoon); _historySoon = setTimeout(saveHistory, 450); }
+
       function saveHistory(label) {
+        checkPartsSoon();
         updateGridExtent();
         // If a group pivot is active, release it first so every object's transform
         // is expressed in world/scene space before we snapshot, then rebuild it.
         const hadPivot = !!groupPivot;
         if (hadPivot) detachGroupPivot();
+        if (objects.length) _sessionTouched = true;
+        clearTimeout(_historySoon); _historySoon = null;
+
+        // A click that changed nothing shouldn't cost an extra press of Undo.
+        const now = historyTimeline[historyIndex];
+        if (now && !label && withoutXray(() => now.length === objects.length && objects.every((o, i) => sameObject(o, now[i])))) {
+          if (hadPivot && selected.length > 1) attachGizmoToSelection();
+          return;
+        }
 
         if (historyIndex < historyTimeline.length - 1) { historyTimeline = historyTimeline.slice(0, historyIndex + 1); }
         objects.forEach(stableId);   // give each object an identity that survives clone()
-        const snapshot = objects.map(obj => {
-          const clone = obj.clone();
-          if (obj.geometry) clone.geometry = obj.geometry.clone();
-          if (obj.material) {
-            if (Array.isArray(obj.material)) clone.material = obj.material.map(m => m.clone());
-            else clone.material = obj.material.clone();
-          }
-          clone.userData = cloneUserData(obj.userData);
-          clone.name = obj.name;
-          return clone;
-        });
+        const snapshot = withoutXray(() => objects.map(o => deepClone(o, snapshotGeometry)));
+        snapshot.forEach(o => setEmissive(o, 0x000000));   // not the selection glow either
         // Carry a label and a small preview alongside the objects, so the history
         // panel can show what each step was. Non-enumerable-ish extras on the array
         // keep the rest of the restore path untouched.
@@ -8409,14 +9771,27 @@
       }
 
       // Work out a readable label by diffing against the previous snapshot, so the
-      // ~46 existing saveHistory() calls don't all need updating by hand.
+      // many saveHistory() calls don't each have to say what they did.
       function describeChange(prev, next) {
         if (!prev) return 'Start';
-        const a = prev.length, b = next.length;
-        if (b > a) return b - a === 1 ? `Added ${next[next.length - 1].name || 'object'}` : `Added ${b - a} objects`;
-        if (b < a) return a - b === 1 ? 'Deleted object' : `Deleted ${a - b} objects`;
-        return 'Edited';
+        const nameOf = (o) => o.userData.name || o.name || (o.userData.isSketch ? 'sketch' : o.type === 'Group' ? 'group' : 'part');
+        const some = (list, verb) => verb + ' ' + (list.length === 1 ? nameOf(list[0]) : list.length + ' parts');
+        const { added, removed } = changedObjects(prev, next);
+        if (added.length && removed.length) return some(added, 'Made');
+        if (added.length) return some(added, 'Added');
+        if (removed.length) return some(removed, 'Deleted');
+        const was = new Map(prev.map(o => [o.userData.msId, o])), what = {};
+        next.forEach(o => {
+          const p = was.get(o.userData.msId); if (!p) return;
+          const kind = shapeDiffers(p, o) ? 'Changed' : p.visible !== o.visible ? (o.visible ? 'Showed' : 'Hid') : p.name !== o.name || p.userData.name !== o.userData.name ? 'Renamed'
+            : p.scale.distanceTo(o.scale) > 1e-5 ? 'Resized' : Math.abs(p.quaternion.dot(o.quaternion)) < 1 - 1e-9 ? 'Turned'
+            : p.position.distanceTo(o.position) > 1e-5 ? 'Moved' : p.material && !Array.isArray(p.material) && p.material.color && !p.material.color.equals(o.material.color) ? 'Coloured' : null;
+          if (kind) (what[kind] = what[kind] || []).push(o);
+        });
+        const kinds = Object.keys(what);
+        return kinds.length === 1 ? some(what[kinds[0]], kinds[0]) : 'Edited';
       }
+      function shapeDiffers(a, b) { return a.geometry !== b.geometry || a.children.length !== b.children.length || a.children.some((c, i) => shapeDiffers(c, b.children[i])); }
 
       // Render the live scene into a small square preview for the history list.
       // The WebGL canvas is created without preserveDrawingBuffer, so its pixels
@@ -8425,7 +9800,6 @@
       // snapshot once it arrives.
       let _thumbWanted = null;   // the snapshot awaiting its preview
       let _thumbMarks = null;    // { added, removed } for that snapshot's glow
-      function captureThumb() { return null; }
       // three.js assigns a fresh uuid on clone(), so snapshots can't be diffed by
       // uuid — every object would look both added and removed. We stamp our own id
       // into userData instead, which cloneUserData carries across faithfully.
@@ -8548,7 +9922,7 @@
           const c = document.createElement('canvas');
           c.width = S; c.height = S;
           const g = c.getContext('2d');
-          g.fillStyle = '#12161c'; g.fillRect(0, 0, S, S);
+          g.fillStyle = '#181514'; g.fillRect(0, 0, S, S);
           const s = Math.min(src.width, src.height);
           g.drawImage(src, (src.width - s) / 2, (src.height - s) / 2, s, s, 0, 0, S, S);
           if (marks) {
@@ -8702,11 +10076,17 @@
             b.className = 'ob-badge'; b.textContent = kids;
             t.appendChild(b);
           }
+          const fault = faultOf(o);
+          if (fault) {
+            const b = document.createElement('span');
+            b.className = 'ob-fault'; b.textContent = '!'; b.setAttribute('aria-label', 'Has a fault: ' + fault.text);
+            t.appendChild(b);
+          }
           const nm = document.createElement('span');
           nm.className = 'ob-name';
           nm.textContent = obLabel(o, kids);
           t.appendChild(nm);
-          t.title = nm.textContent + ' — click the name to rename';
+          t.title = nm.textContent + (fault ? ' has a fault: ' + fault.text : ' — click the name to rename');
           // Click the name to rename, the way Finder and Explorer do. The first
           // click on a tile selects it; clicking the name after that renames,
           // so selecting never accidentally starts an edit.
@@ -8730,7 +10110,7 @@
           t.ondblclick = () => {
             selected = [o];
             refreshSelectionVisual(); attachGizmoToSelection();
-            const b = document.getElementById('bld-frame-sel'); if (b) b.click();
+            frameObjects(selected);
             renderObjectBrowser();
           };
           grid.appendChild(t);
@@ -8748,30 +10128,36 @@
 
       function triggerUndo() {
         if (currentMode === 'sketching') { sketchUndo(); return; }
-        if (historyIndex > 0) {
-          historyIndex--; restoreStateFromSnapshot(historyTimeline[historyIndex]); banner("Undo");
-          renderHistoryPanel();
-        } else banner("Nothing to undo.");
+        settleHistory();
+        if (historyIndex <= 0) return banner('Nothing to undo.');
+        goToStep(historyIndex - 1, 'Undone: ' + (historyTimeline[historyIndex].label || 'last change'));
       }
 
       function triggerRedo() {
         if (currentMode === 'sketching') { sketchRedo(); return; }
-        if (historyIndex < historyTimeline.length - 1) {
-          historyIndex++; restoreStateFromSnapshot(historyTimeline[historyIndex]); banner("Redo");
-          renderHistoryPanel();
-        } else banner("Nothing to redo.");
+        settleHistory();
+        if (historyIndex >= historyTimeline.length - 1) return banner('Nothing to redo.');
+        goToStep(historyIndex + 1, 'Redone: ' + (historyTimeline[historyIndex + 1].label || 'last change'));
       }
 
       // Jump straight to any point in the timeline. Stepping back doesn't discard
       // anything — the later steps stay available until you make a new edit, which
       // is what replaces them.
       function jumpToHistory(i) {
+        settleHistory();
         if (i < 0 || i >= historyTimeline.length || i === historyIndex) return;
+        goToStep(i, historyTimeline[i].label || 'Jumped');
+      }
+      function goToStep(i, msg) {
+        if (transformControl.dragging) return;        // let go of the part first
         historyIndex = i;
         restoreStateFromSnapshot(historyTimeline[i]);
-        renderHistoryPanel();
-        banner(historyTimeline[i].label || 'Jumped');
+        renderHistoryPanel(); scheduleSessionSave();
+        banner(msg);
       }
+      // A change still waiting to be recorded has to be a step before undo can
+      // take it back.
+      function settleHistory() { if (_historySoon) saveHistory(); }
 
       // ── Edit actions (shared by toolbar buttons and keyboard shortcuts) ──
       function deleteSelected() {
@@ -8825,11 +10211,9 @@
       }
 
       function cloneObject(src, offset = 25) {
-        const c = src.clone();
-        if (src.geometry) c.geometry = src.geometry.clone();
-        if (src.material) c.material = Array.isArray(src.material) ? src.material.map(m => m.clone()) : src.material.clone();
+        const c = withoutXray(() => deepClone(src, g => g.clone()));
+        c.traverse(o => { delete o.userData.msId; });    // a copy is a new object, not the same one twice
         c.position.x += offset;
-        c.userData = cloneUserData(src.userData || {});
         return c;
       }
 
@@ -9047,7 +10431,7 @@
       function registerSolid(mesh, selectIt) {
         mesh.castShadow = true; mesh.receiveShadow = true;
         scene.add(mesh); objects.push(mesh);
-        if (selectIt) { objects.forEach(o => setEmissive(o, 0x000000)); selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh); }
+        if (selectIt) { objects.forEach(o => setEmissive(o, 0x000000)); selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh); }
       }
 
       // Helper: pull a mesh's triangles into world space as [{x,y,z}×3] arrays.
@@ -9217,18 +10601,6 @@
         }, 30);
       }
 
-      // ── CHAMFER (flat bevel on picked edges) ────────────────────────────────
-      // Reuses the fillet edge picker but cuts a flat bevel instead of a round.
-      // Implemented as a small boolean: build a cutting prism along each picked
-      // edge, angled at 45°, and subtract. For robustness we approximate by
-      // scaling the fillet with a single-segment (flat) profile.
-      function chamferPickedEdges(size) {
-        if (!filletState.mesh) return banner("⚠️ Pick edges with the Fillet tool first, then chamfer.");
-        if (filletState.picked.size === 0) return banner("⚠️ Click at least one edge to pick it.");
-        // Pass chamfer=true straight through so the deferred geometry work uses the
-        // flat-bevel profile (no reliance on a global that could reset early).
-        filletPickedEdges(true);
-      }
 
       // ── ARRAY / PATTERN ─────────────────────────────────────────────────────
       // Linear: N copies spaced by (dx,dy,dz) mm. Circular: N copies revolved
@@ -9237,7 +10609,7 @@
         // Array works on solids AND baked sketch layers (so you can lay out a row or
         // grid of holes/perforations to cut later).
         const targets = selected.filter(o => o.geometry || o.userData.isSketch);
-        if (!targets.length) return banner("⚠️ Select a solid or a baked sketch to array.");
+        if (!targets.length) return banner("⚠️ Select a solid or a sketch to repeat.");
         if (count < 2) return banner("⚠️ Count must be 2 or more.");
         detachGroupPivot();
         const made = [];
@@ -9263,7 +10635,7 @@
 
       function arrayCircular(count) {
         const targets = selected.filter(o => o.geometry || o.userData.isSketch);
-        if (!targets.length) return banner("⚠️ Select a solid or a baked sketch to array.");
+        if (!targets.length) return banner("⚠️ Select a solid or a sketch to repeat.");
         if (count < 2) return banner("⚠️ Count must be 2 or more.");
         detachGroupPivot();
 
@@ -9415,7 +10787,7 @@
       function revolveSketch(segmentsCount, degrees, axis, offset) {
         // find a baked sketch layer to revolve
         const sketchGrp = [...selected, ...objects].find(o => o.userData && o.userData.isSketch && o.userData.shapes);
-        if (!sketchGrp) return banner("⚠️ Bake a sketch first (a closed profile), select it, then Revolve.");
+        if (!sketchGrp) return banner("⚠️ Finish a closed sketch first, select it, then Revolve.");
         const shapes = sketchGrp.userData.shapes;
         if (!shapes || !shapes.length) return banner("⚠️ That sketch has no closed profile.");
         try {
@@ -9589,7 +10961,7 @@
           rings.push(pts.map(p => new THREE.Vector3(p.x, p.y, 0).applyMatrix4(tf)));
         });
 
-        if (rings.length < 2) return banner("⚠️ Loft needs two profiles — pick two solid faces (Push/Pull tool), or select two baked sketches, or one of each.");
+        if (rings.length < 2) return banner("⚠️ Loft needs two profiles — pick two solid faces (Push/Pull tool), or select two sketches, or one of each.");
 
         try {
           let A = rings[0].slice();
@@ -9704,34 +11076,421 @@
       }
 
       function restoreStateFromSnapshot(snapshot) {
+        const idOf = (o) => o.userData.msId;
+        const picked = selected.map(idOf), before = new Set(objects.map(idOf));
+        xrayClearAll();
         detachGroupPivot();
         transformControl.detach(); selected = [];
-        objects.forEach(obj => scene.remove(obj));
-        objects = snapshot.map(obj => {
-          const res = obj.clone();
-          if (obj.geometry) res.geometry = obj.geometry.clone();
-          if (obj.material) {
-            if (Array.isArray(obj.material)) res.material = obj.material.map(m => m.clone());
-            else res.material = obj.material.clone();
-          }
-          res.userData = cloneUserData(obj.userData);
-          res.name = obj.name;
-          scene.add(res); return res;
+        clearPushPullFaceHighlight();
+        const editing = activeTool === 'fillet' && filletState.mesh && idOf(filletState.mesh);
+        resetFillet();
+        // Parts this step didn't touch stay as they are. The ones that did change
+        // still share geometry with what's on the graphics card where they can.
+        const now = new Map(objects.map(o => [idOf(o), o])), stay = new Set();
+        snapshot.forEach(s => { const o = now.get(idOf(s)); if (o && sameObject(o, s)) stay.add(o); });
+        const live = new Map();
+        objects.forEach(o => {
+          if (stay.has(o)) return;
+          scene.remove(o);
+          o.traverse(c => { if (c.geometry) live.set(snapshotGeometry(c.geometry), c.geometry); });
         });
+        const reuse = (snap) => {
+          const g = live.get(snap);
+          if (g) { live.delete(snap); return g; }
+          const copy = snap.clone();
+          _geoSnaps.set(copy, { sig: geometrySignature(copy), snap });
+          return copy;
+        };
+        objects = snapshot.map(s => {
+          const o = now.get(idOf(s));
+          if (stay.has(o)) return o;
+          const made = deepClone(s, reuse); scene.add(made); return made;
+        });
+        // Keep hold of what was selected; if that has gone, take what came back.
+        if (['select', 'slice', 'mold'].includes(activeTool)) {
+          selected = objects.filter(o => picked.includes(idOf(o)));
+          if (!selected.length) selected = objects.filter(o => !before.has(idOf(o)));
+        }
+        refreshSelectionVisual();
+        if (activeTool === 'slice' && sliceState.armed) transformControl.attach(sliceState.planeHelper);
+        else attachGizmoToSelection();
+        if (editing) {                    // stay on the same part so more edges can be picked
+          const same = objects.find(o => idOf(o) === editing);
+          if (same) { selected = [same]; beginFilletEdgePicking(); }
+        }
         updateStatus(); updateFloatingHUD();
       }
+      // ══ Shape library and My objects ════════════════════════════════════════
+      // Ready-made parts you size by typing dimensions, plus a personal shelf of
+      // anything you've made and want to reuse.
+      //
+      // To add a shape, add an entry to SHAPES: a label, its fields as
+      // [key, label, default, min, max, step], or [key, label, default, [[value, label], …]]
+      // for a choice, and a build(v) that returns geometry
+      // standing on Z (the plate). Everything else — the picker, the form, the live
+      // preview, validation — comes from that entry.
+      const _shapeOf = (pts) => new THREE.Shape(pts.map(p => new THREE.Vector2(p[0], p[1])));
+      const _ring = (n, r, a0) => Array.from({ length: n }, (_, i) => {
+        const a = (a0 || 0) + i / n * Math.PI * 2; return [Math.cos(a) * r, Math.sin(a) * r];
+      });
+      const _hole = (x, y, r, n) => new THREE.Path(_ring(n || 48, r).map(p => new THREE.Vector2(p[0] + x, p[1] + y)));
+      const _extrude = (shape, h) => new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false, steps: 1 });
+      // Spin an [radius, height] outline round Z. List it from the bottom up, on the outside.
+      const _spin = (pts, seg) => new THREE.LatheGeometry(pts.map(p => new THREE.Vector2(p[0], p[1])), seg || 72).rotateX(Math.PI / 2);
+      const _need = (ok, msg) => { if (!ok) throw new Error(msg); };
 
+      function _roundedBox(w, d, h, r) {
+        const s = 5, n = s * 2 + 1;                       // s steps round each corner, flat between
+        const g = new THREE.BoxGeometry(1, 1, 1, n, n, n), p = g.attributes.position;
+        const half = [w / 2 - r, d / 2 - r, h / 2 - r], v = new THREE.Vector3();
+        for (let i = 0; i < p.count; i++) {
+          const o = [], c = [];
+          [p.getX(i), p.getY(i), p.getZ(i)].forEach((q, k) => {
+            const t = Math.round((q + 0.5) * n);
+            o[k] = t <= s ? t / s - 1 : (t - s - 1) / s;
+            c[k] = t <= s ? -half[k] : half[k];
+          });
+          v.set(...o).normalize().multiplyScalar(r);
+          p.setXYZ(i, c[0] + v.x, c[1] + v.y, c[2] + v.z);
+        }
+        return g;
+      }
+      function _gearShape(v) {
+        const pitch = v.teeth * v.module / 2, tip = pitch + v.module, root = pitch - 1.25 * v.module;
+        _need(root > 0 && v.bore / 2 < root - 0.5, 'The bore is too big for this gear — add teeth or raise the tooth size.');
+        const pts = [], step = Math.PI * 2 / v.teeth;
+        // Tooth widths (as a fraction of the pitch) at root, pitch circle and tip.
+        for (let i = 0; i < v.teeth; i++) {
+          const a = i * step;
+          [[root, -0.31], [pitch, -0.24], [tip, -0.12], [tip, 0.12], [pitch, 0.24], [root, 0.31]]
+            .forEach(([r, f]) => pts.push([Math.cos(a + f * step) * r, Math.sin(a + f * step) * r]));
+        }
+        const s = _shapeOf(pts);
+        if (v.bore > 0) s.holes.push(_hole(0, 0, v.bore / 2));
+        return s;
+      }
+
+      const SHAPES = {
+        box: { label: 'Box', fields: [['w', 'Width', 30, .5, 500, .5], ['d', 'Depth', 20, .5, 500, .5], ['h', 'Height', 10, .5, 500, .5]],
+          build: v => new THREE.BoxGeometry(v.w, v.d, v.h) },
+        rbox: { label: 'Rounded box', fields: [['w', 'Width', 30, 1, 500, .5], ['d', 'Depth', 20, 1, 500, .5], ['h', 'Height', 12, 1, 500, .5], ['r', 'Corner radius', 3, .2, 100, .1]],
+          build: v => { _need(v.r * 2 < Math.min(v.w, v.d, v.h), 'Corner radius must be less than half the smallest side.'); return _roundedBox(v.w, v.d, v.h, v.r); } },
+        cyl: { label: 'Cylinder', fields: [['dia', 'Diameter', 20, .5, 500, .5], ['h', 'Height', 20, .5, 500, .5]],
+          build: v => _extrude(_shapeOf(_ring(96, v.dia / 2)), v.h) },
+        tube: { label: 'Tube / ring', fields: [['od', 'Outer diameter', 24, 1, 500, .5], ['id', 'Inner diameter', 18, .5, 499, .5], ['h', 'Height', 20, .5, 500, .5]],
+          build: v => { _need(v.id < v.od, 'The inner diameter must be smaller than the outer.'); const s = _shapeOf(_ring(96, v.od / 2)); s.holes.push(_hole(0, 0, v.id / 2, 96)); return _extrude(s, v.h); } },
+        cone: { label: 'Cone / taper', fields: [['b', 'Bottom diameter', 24, .5, 500, .5], ['t', 'Top diameter', 8, 0, 500, .5], ['h', 'Height', 24, .5, 500, .5]],
+          build: v => _spin([[0, 0], [v.b / 2, 0], [v.t / 2, v.h], [0, v.h]], 96) },
+        sphere: { label: 'Sphere', fields: [['dia', 'Diameter', 24, .5, 500, .5]],
+          build: v => new THREE.SphereGeometry(v.dia / 2, 64, 40) },
+        dome: { label: 'Dome', fields: [['dia', 'Diameter', 30, .5, 500, .5], ['h', 'Height', 15, .5, 500, .5]],
+          build: v => _spin([[0, 0], ...Array.from({ length: 25 }, (_, i) => { const a = i / 24 * Math.PI / 2; return [i === 24 ? 0 : Math.cos(a) * v.dia / 2, Math.sin(a) * v.h]; })]) },
+        capsule: { label: 'Capsule', fields: [['dia', 'Diameter', 12, .5, 300, .5], ['len', 'Overall length', 36, 1, 500, .5]],
+          build: v => { const r = v.dia / 2; _need(v.len > v.dia, 'Length must be more than the diameter.');
+            const arc = (a, z) => Array.from({ length: 17 }, (_, i) => { const t = a + i / 16 * Math.PI / 2; return [Math.max(0, Math.cos(t) * r) < 1e-9 ? 0 : Math.cos(t) * r, z + Math.sin(t) * r]; });
+            return _spin([...arc(-Math.PI / 2, r), ...arc(0, v.len - r)]); } },
+        torus: { label: 'Torus', fields: [['dia', 'Overall diameter', 36, 2, 500, .5], ['t', 'Thickness', 8, .5, 200, .5]],
+          build: v => { _need(v.t * 2 < v.dia, 'Thickness must be less than half the diameter.'); return new THREE.TorusGeometry((v.dia - v.t) / 2, v.t / 2, 32, 96); } },
+        prism: { label: 'Prism (3–12 sides)', fields: [['n', 'Sides', 6, 3, 12, 1], ['dia', 'Across corners', 24, .5, 500, .5], ['h', 'Height', 12, .5, 500, .5]],
+          build: v => _extrude(_shapeOf(_ring(v.n, v.dia / 2, Math.PI / v.n)), v.h) },
+        pyramid: { label: 'Pyramid', fields: [['n', 'Sides', 4, 3, 12, 1], ['dia', 'Across corners', 30, .5, 500, .5], ['h', 'Height', 22, .5, 500, .5]],
+          build: v => _spin([[0, 0], [v.dia / 2, 0], [0, v.h]], v.n) },
+        star: { label: 'Star', fields: [['n', 'Points', 5, 3, 24, 1], ['dia', 'Diameter', 32, 1, 500, .5], ['inner', 'Inner size (%)', 45, 10, 95, 1], ['h', 'Height', 6, .5, 500, .5]],
+          build: v => { const o = _ring(v.n, v.dia / 2, Math.PI / 2), i = _ring(v.n, v.dia / 2 * v.inner / 100, Math.PI / 2 + Math.PI / v.n); return _extrude(_shapeOf(o.flatMap((p, k) => [p, i[k]])), v.h); } },
+        heart: { label: 'Heart', fields: [['w', 'Width', 30, 2, 500, .5], ['h', 'Height', 6, .5, 500, .5]],
+          build: v => _extrude(_shapeOf(Array.from({ length: 80 }, (_, i) => { const t = i / 80 * Math.PI * 2, k = v.w / 32;
+            return [-16 * Math.sin(t) ** 3 * k, (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)) * k]; }).reverse()), v.h) },
+        gear: { label: 'Gear', fields: [['teeth', 'Teeth', 18, 6, 120, 1], ['module', 'Tooth size (module)', 2, .3, 20, .1], ['h', 'Thickness', 6, .5, 200, .5], ['bore', 'Bore diameter', 5, 0, 300, .5]],
+          build: v => _extrude(_gearShape(v), v.h) },
+        plate: { label: 'Plate with holes', fields: [['w', 'Width', 50, 4, 500, .5], ['d', 'Depth', 30, 4, 500, .5], ['h', 'Thickness', 4, .4, 200, .2], ['hole', 'Hole diameter', 4, .5, 200, .1], ['inset', 'Hole centre from edge', 6, .5, 200, .5]],
+          build: v => { const r = v.hole / 2, x = v.w / 2 - v.inset, y = v.d / 2 - v.inset;
+            _need(v.inset > r + 0.2, 'The holes break out of the edge — move them further in.'); _need(x > r && y > r, 'The holes overlap — use a smaller hole or inset.');
+            const s = _shapeOf([[-v.w / 2, -v.d / 2], [v.w / 2, -v.d / 2], [v.w / 2, v.d / 2], [-v.w / 2, v.d / 2]]);
+            [[-x, -y], [x, -y], [x, y], [-x, y]].forEach(c => s.holes.push(_hole(c[0], c[1], r))); return _extrude(s, v.h); } },
+        bracket: { label: 'L-bracket', fields: [['l', 'Leg length', 30, 2, 500, .5], ['h', 'Leg height', 30, 2, 500, .5], ['w', 'Width', 20, .5, 500, .5], ['t', 'Thickness', 4, .4, 200, .2]],
+          build: v => { _need(v.t < Math.min(v.l, v.h), 'Thickness must be less than both legs.'); return _extrude(_shapeOf([[0, 0], [v.l, 0], [v.l, v.t], [v.t, v.t], [v.t, v.h], [0, v.h]]), v.w).rotateX(Math.PI / 2); } },
+        tray: { label: 'Open box / tray', fields: [['w', 'Width', 60, 2, 500, .5], ['d', 'Depth', 40, 2, 500, .5], ['h', 'Height', 25, 1, 500, .5], ['t', 'Wall & floor', 2, .4, 50, .1]],
+          build: v => { _need(v.t * 2 < Math.min(v.w, v.d) && v.t < v.h, 'The walls are too thick for this size.'); const C = window.CSGEngine;
+            const solid = (w, d, h, z) => C.fromMesh(new THREE.Mesh(new THREE.BoxGeometry(w, d, h).translate(0, 0, z + h / 2), new THREE.MeshBasicMaterial()));
+            const g = C.toGeometry(solid(v.w, v.d, v.h, 0).subtract(solid(v.w - v.t * 2, v.d - v.t * 2, v.h, v.t))); g.deleteAttribute('color'); return g; } },
+        thread: { label: 'Screw thread', fields: [['kind', 'Type', 'bolt', [['bolt', 'Bolt (outside)'], ['nut', 'Nut (cutting tool)']]],
+            ['dia', 'Diameter', 10, 2, 100, .1], ['pitch', 'Pitch (turn spacing)', 1.5, .3, 10, .05], ['len', 'Length', 20, 1, 200, .5],
+            ['hand', 'Direction', 'right', [['right', 'Right-hand'], ['left', 'Left-hand']]]],
+          note: v => (v.kind === 'nut' ? 'Place this where the threaded hole goes, then select it with your part and use Modify → Cut one from another.' : 'A threaded rod, like a bolt or screw.') +
+            ' Standard pitches: M6 1.0, M8 1.25, M10 1.5.',
+          build: v => { _need(v.pitch < v.len, 'The pitch must be smaller than the length.'); _need(v.len / v.pitch <= 120, 'That is over 120 turns. Use a shorter length or a bigger pitch.');
+            return buildThreadGeometry({ diameter: v.dia, pitch: v.pitch, length: v.len, handedness: v.hand }); } }
+      };
+
+      let shapeKey = 'box';
+      const shapeValues = {};       // key -> { field: number }, remembered while the app is open
+      Object.keys(SHAPES).forEach(k => { shapeValues[k] = Object.fromEntries(SHAPES[k].fields.map(f => [f[0], f[2]])); });
+
+      function buildShape(key, values) {
+        const def = SHAPES[key], v = {};
+        def.fields.forEach(([k, label, , min, max, step]) => {
+          const n = values[k];
+          if (Array.isArray(min)) { v[k] = n; return; }
+          _need(isFinite(n) && n >= min && n <= max, `${label} must be between ${min} and ${max}.`);
+          v[k] = step === 1 ? Math.round(n) : n;
+        });
+        const g = makeGeometryCSGReady(dropDegenerateTriangles(def.build(v)));
+        g.computeBoundingBox();
+        const c = g.boundingBox.getCenter(new THREE.Vector3());
+        g.translate(-c.x, -c.y, -c.z);
+        return g;
+      }
+
+      // Put a new solid on the plate beside what's already there, selected.
+      function placeNewSolid(mesh, name) {
+        detachGroupPivot();
+        mesh.geometry.computeBoundingBox();
+        mesh.userData.name = name;
+        const spot = freeSpotOnPlate(new THREE.Box3().setFromObject(mesh));
+        mesh.position.add(spot);
+        mesh.castShadow = true; mesh.receiveShadow = true;
+        scene.add(mesh); objects.push(mesh);
+        selected = [mesh];
+        refreshSelectionVisual(); attachGizmoToSelection();
+        saveHistory('Added ' + name); updateStatus(); updateFloatingHUD();
+      }
+      // How far to move something with these bounds so it stands on the plate in
+      // the clear: the middle if that's free, otherwise just right of everything.
+      function freeSpotOnPlate(box) {
+        const c = box.getCenter(new THREE.Vector3());
+        const move = new THREE.Vector3(-c.x, -c.y, -box.min.z);
+        const want = box.clone().translate(move).expandByScalar(-0.01);
+        const all = new THREE.Box3(); let clash = false;
+        objects.forEach(o => {
+          if (!o.visible) return;
+          const b = new THREE.Box3().setFromObject(o);
+          all.union(b); clash = clash || b.intersectsBox(want);
+        });
+        if (clash) move.x += all.max.x + 5 - (box.min.x + move.x);
+        return move;
+      }
+
+      function renderShapeForm() {
+        const pick = document.getElementById('shape-pick'), form = document.getElementById('shape-fields');
+        pick.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.shape === shapeKey));
+        form.textContent = '';
+        SHAPES[shapeKey].fields.forEach(([k, label, , min, max, step]) => {
+          const row = document.createElement('label'); row.className = 'shape-field';
+          const name = document.createElement('span'); name.textContent = label;
+          if (Array.isArray(min)) {
+            const list = document.createElement('select');
+            min.forEach(([value, text]) => list.add(new Option(text, value)));
+            list.value = shapeValues[shapeKey][k]; list.dataset.field = k;
+            list.onchange = () => { shapeValues[shapeKey][k] = list.value; checkShape(); };
+            row.append(name, list); form.appendChild(row); return;
+          }
+          const input = document.createElement('input');
+          Object.assign(input, { type: 'number', min, max, step, value: shapeValues[shapeKey][k] });
+          input.dataset.field = k;
+          input.oninput = () => { shapeValues[shapeKey][k] = parseFloat(input.value); checkShape(); };
+          row.append(name, input); form.appendChild(row);
+        });
+        checkShape();
+      }
+      function checkShape() {
+        const err = document.getElementById('shape-error'), note = SHAPES[shapeKey].note;
+        document.getElementById('shape-note').textContent = note ? note(shapeValues[shapeKey]) : '';
+        try { buildShape(shapeKey, shapeValues[shapeKey]).dispose(); err.textContent = ''; return true; }
+        catch (e) { err.textContent = e.message; return false; }
+      }
+      function setupShapeLibrary() {
+        const pick = document.getElementById('shape-pick');
+        Object.keys(SHAPES).forEach(k => {
+          const b = document.createElement('button');
+          b.className = 'mini-btn'; b.dataset.shape = k; b.textContent = SHAPES[k].label;
+          b.onclick = () => { shapeKey = k; renderShapeForm(); if (window.MS_PREVIEW_REFRESH) MS_PREVIEW_REFRESH(); };
+          pick.appendChild(b);
+        });
+        renderShapeForm();
+        window.MS_PREVIEW.shapes = () => { try { return buildShape(shapeKey, shapeValues[shapeKey]); } catch (e) { return null; } };
+        document.getElementById('bld-shape-add').onclick = () => {
+          try {
+            const mesh = new THREE.Mesh(buildShape(shapeKey, shapeValues[shapeKey]), new THREE.MeshStandardMaterial({ color: 0xb0b8c8, roughness: 0.38, metalness: 0.05 }));
+            const name = SHAPES[shapeKey].label;
+            placeNewSolid(mesh, name);
+            banner(`${name} added — type exact sizes in the Scale box, or drag the gizmo.`);
+          } catch (e) { banner('⚠️ ' + e.message); }
+        };
+
+        // ── My objects ────────────────────────────────────────────────────────
+        const nameBox = document.getElementById('lib-name');
+        document.getElementById('lib-save').onclick = () => {
+          saveToLibrary(nameBox.value.trim()).then(ok => { if (ok) nameBox.value = ''; });
+        };
+        window.msLibrary = { refresh: renderLibrary, save: saveToLibrary };
+      }
+
+      const LIB_PREFIX = 'lib:';
+      const libReady = () => window.Store && Store.available;
+      async function saveToLibrary(name) {
+        if (!libReady()) { banner('⚠️ This browser cannot store objects.'); return false; }
+        if (!selected.length) { banner('Select the object you want to keep first.'); return false; }
+        const wasMany = selected.length > 1;
+        detachGroupPivot();                       // so positions are read in world space
+        const items = selected.slice();
+        const rec = {
+          id: LIB_PREFIX + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+          name: name || (wasMany ? 'Set of ' + items.length : obLabel(items[0], 0)),
+          savedAt: Date.now(), thumb: obThumb(items[0]), objects: serializeScene(items)
+        };
+        if (wasMany) attachGizmoToSelection();
+        try { await Store.set(rec.id, rec); }
+        catch (e) { console.error(e); banner('⚠️ Could not save that object — the device may be out of space.'); return false; }
+        banner(`“${rec.name}” saved to My objects.`);
+        renderLibrary();
+        return true;
+      }
+      function insertFromLibrary(rec) {
+        const made = rec.objects.map(objectFromRecord);
+        detachGroupPivot();
+        const box = new THREE.Box3();
+        made.forEach(o => { o.visible = true; o.updateMatrixWorld(true); box.expandByObject(o); });
+        const move = freeSpotOnPlate(box);
+        made.forEach(o => { o.position.add(move); scene.add(o); objects.push(o); });
+        if (made.length === 1 && !made[0].userData.name) made[0].userData.name = rec.name;
+        selected = made;
+        refreshSelectionVisual(); attachGizmoToSelection();
+        saveHistory('Added ' + rec.name); updateStatus(); updateFloatingHUD();
+        banner(`Added “${rec.name}”.`);
+      }
+      async function renderLibrary() {
+        const list = document.getElementById('lib-list');
+        if (!libReady()) { list.textContent = 'Not available in this browser.'; return; }
+        let recs = [];
+        try { recs = await Store.all(LIB_PREFIX); } catch (e) { console.error(e); }
+        list.textContent = '';
+        if (!recs.length) {
+          const e = document.createElement('div'); e.className = 'hint'; e.style.textAlign = 'left';
+          e.textContent = 'Nothing saved yet. Select something on the plate, give it a name above and press Save.';
+          list.appendChild(e); return;
+        }
+        recs.sort((a, b) => b.savedAt - a.savedAt).forEach(rec => {
+          const row = document.createElement('div'); row.className = 'lib-row';
+          const img = document.createElement('img'); img.alt = ''; if (rec.thumb) img.src = rec.thumb;
+          const label = document.createElement('span'); label.textContent = rec.name;
+          const add = document.createElement('button'); add.className = 'mini-btn primary'; add.textContent = 'Add';
+          add.onclick = () => insertFromLibrary(rec);
+          const del = document.createElement('button'); del.className = 'mini-btn danger'; del.textContent = 'Delete';
+          del.onclick = () => { msAsk({ title: 'Delete “' + rec.name + '”?', text: 'It will be removed from My objects. Parts already on the plate stay.', yes: 'Delete', danger: true }).then(yes => { if (yes) Store.del(rec.id).then(renderLibrary); }); };
+          row.append(img, label, add, del); list.appendChild(row);
+        });
+      }
+
+
+      // ── Commands ─────────────────────────────────────────────────────────────
+      // What the menus and the keyboard shortcuts run. One entry per command, so
+      // a menu item, its shortcut and its button always do the same thing.
+      const click = (id) => document.getElementById(id).click();
+      const _tool = (t) => () => { if (activeTool !== t) setActiveTool(t); };
+      const _gizmo = (id) => () => { if (activeTool !== 'select' && activeTool !== 'slice') setActiveTool('select'); click(id); };
+
+      // Esc backs out one step at a time: what you're in the middle of, then the
+      // tool, then the selection.
+      function stepBack() {
+        if (transformControl.dragging) return;
+        if (_layFlatArmed) return disarmLayFlat('Lay flat cancelled.');
+        if (currentMode === 'measure' && (measureState.p1 || measureState.p2)) { clearMeasure(); return banner('Measurement cleared.'); }
+        if (activeTool === 'fillet' && filletState.picked.size) return click('bld-fillet-clear');
+        if (activeTool !== 'select') return setActiveTool('select');
+        if (selected.length) clearSelection();
+      }
+
+      // Arrow keys move the selection across the plate as you see it on screen.
+      function nudge(right, away, up) {
+        return (e) => {
+          if (!selected.length || transformControl.dragging || !['select', 'slice', 'mold'].includes(activeTool)) return false;
+          const step = (e && e.shiftKey ? 10 : 1), d = new THREE.Vector3(0, 0, up * step);
+          if (right || away) {
+            const v = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);      // the camera's right
+            const x = Math.abs(v.x) >= Math.abs(v.y) ? new THREE.Vector3(Math.sign(v.x) || 1, 0, 0) : new THREE.Vector3(0, Math.sign(v.y), 0);
+            d.copy(right ? x.multiplyScalar(right * step) : new THREE.Vector3(-x.y, x.x, 0).multiplyScalar(away * step));
+          }
+          const o = selected.length > 1 && groupPivot ? groupPivot : selected[0];
+          o.position.add(d); o.updateMatrixWorld(true);
+          if (moveGizmoTarget === o) { movePivot.position.copy(o.position); movePivotLastPos.copy(o.position); movePivot.updateMatrixWorld(); }
+          updateFloatingHUD(); invalidate();
+          saveHistorySoon();
+        };
+      }
+
+      const COMMANDS = {
+        undo: triggerUndo, redo: triggerRedo, history: () => msHistory.toggle(),
+        cut: cutSelected, copy: copySelected, paste: pasteClipboard,
+        duplicate: duplicateSelected, delete: deleteSelected,
+        selectAll: selectAllObjects, selectNone: clearSelection, deselect: stepBack,
+        invertSelection() {
+          const rest = objects.filter(o => !selected.includes(o));
+          clearSelection(); selected = rest;
+          refreshSelectionVisual(); attachGizmoToSelection(); updateStatus(); updateFloatingHUD();
+        },
+        group: groupSelected, ungroup: ungroupSelected, merge: mergeSelected,
+        drop: settleSelected, centre: centreSelected,
+        open: () => click('bld-dropzone'),
+        save: () => { saveSession(); banner('Saved on this device.'); },
+        export: () => openExportModel(),
+        add: () => openBuilderDialog('shapes'),
+        newScene,
+        toolSelect: _tool('select'), toolSketch: _tool('sketch'), toolPushpull: _tool('pushpull'), toolSculpt: _tool('sculpt'),
+        toolSlice: _tool('slice'), toolFillet: _tool('fillet'), toolMold: _tool('mold'), toolPaint: _tool('paint'), toolMeasure: _tool('measure'),
+        gizmoMove: _gizmo('gizmo-translate'), gizmoRotate: _gizmo('gizmo-rotate'), gizmoScale: _gizmo('gizmo-scale'),
+        nudgeLeft: nudge(-1, 0, 0), nudgeRight: nudge(1, 0, 0), nudgeUp: nudge(0, 1, 0), nudgeDown: nudge(0, -1, 0), raise: nudge(0, 0, 1), lower: nudge(0, 0, -1),
+        frameSel: () => frameObjects(selected.length ? selected : null), frameAll: () => frameObjects(null),
+        viewFront: () => setStandardView('front'), viewRight: () => setStandardView('right'), viewTop: () => setStandardView('top'), viewIso: () => setStandardView('iso'),
+        sectionView: openSectionPanel,
+        xray: () => { setXray(!getXray()); banner(getXray() ? 'Parts around your selection turn see-through.' : 'Parts around your selection stay solid.'); },
+        panel: () => msLayout.toggleSide(), shortcuts: () => openShortcuts(),
+        // For ticks and greyed-out items in the menus
+        state: () => ({
+          selected: selected.length, clipboard: !!(clipboard && clipboard.length), section: section.on, xray: xrayEnabled,
+          canUndo: activeTool === 'sketch' || historyIndex > 0, canRedo: activeTool === 'sketch' || historyIndex < historyTimeline.length - 1,
+          multi: multiSelectMode, mirrorKeep: mirrorKeepOriginal, faceSnap: snapEnabled, centreSnap: centerSnapEnabled
+        })
+      };
+      window.ms3D = COMMANDS;
+      Object.assign(Keys.run.model, COMMANDS);
+      Object.assign(Keys.run.sketch, { active: () => currentMode === 'sketching' });
+      Keys.list('sketch').forEach(a => { Keys.run.sketch[a.id] = () => setSketchTool(a.id); });
+
+      // Start again. The undo history is kept, so a slip can still be put right.
+      async function newScene() {
+        if (objects.length && !await msAsk({ title: 'Start a new scene?', text: 'This clears everything on the plate, including the auto-saved copy. You can still undo it until you close the app.', yes: 'Start new', danger: true })) return;
+        setActiveTool('select');
+        detachGroupPivot(); xrayClearAll();
+        objects.forEach(o => scene.remove(o));
+        objects = []; selected = []; transformControl.detach();
+        saveHistory('New scene'); clearSession(); updateStatus(); updateFloatingHUD();
+        banner('New scene. Undo brings the old one back.');
+      }
+
+      // Keys that belong to what you're drawing, on top of the shared shortcuts.
+      function onKeyDown(e) {
+        if (e.defaultPrevented || Keys.scopeNow() !== 'model') return;
+        if (currentMode === 'sketching') {
+          if (e.key === 'Escape') { finishSketchPath(); return; }
+          // Undo works even while the size box has the focus.
+          if (e.ctrlKey || e.metaKey) {
+            if (Keys.is('model', 'undo', e)) { e.preventDefault(); sketchUndo(); return; }
+            if (Keys.is('model', 'redo', e)) { e.preventDefault(); sketchRedo(); return; }
+          }
+          if (e.key === 'Enter' && !/^(INPUT|TEXTAREA|BUTTON)$/.test(e.target.tagName)) { if (!finishSketchPath()) bakeSketch(); }
+        }
+      }
       // ── Tool rail: switch active tool and show only the relevant panels ──
       let activeTool = 'select';
       // Which sidebar sections are visible for each tool. Shared sections
       // (layers, extrude, import/export, workspace) always stay available.
       const TOOL_PANELS = {
-        sketch: ['sketch-panel', 'layer-panel', 'sec-array'],
+        sketch: ['sketch-panel', 'layer-panel'],
         sculpt: ['sec-sculpt', 'sec-smooth'],
         pushpull: ['layer-panel', 'sec-extrude', 'sec-revolve', 'sec-loft'],
         slice:  ['sec-slice'],
         mold:   ['sec-mold'],
-        fillet: ['sec-fillet', 'sec-chamfer'],
+        fillet: ['sec-fillet'],
         paint: ['sec-paint'],
         measure: ['sec-measure']
       };
@@ -9739,14 +11498,14 @@
       // groups depending on which tab is chosen — instead of dumping every
       // section on screen at once.
       const TAB_PANELS = {
-        select: ['sec-select-mini', 'sec-workspace', 'sec-align'],
-        create: ['sec-primitives', 'sec-text3d', 'sec-img3d', 'sec-thread', 'sec-qr3d'],
-        edit:   ['sec-mirror', 'sec-combine', 'sec-booleans', 'sec-shell', 'sec-array'],
+        select: ['sec-select-mini', 'sec-align'],
+        create: ['sec-primitives', 'sec-shapes', 'sec-mylib', 'sec-text3d', 'sec-img3d', 'sec-photo3d', 'sec-qr3d', 'sec-revolve', 'sec-loft'],
+        edit:   ['sec-combine', 'sec-booleans', 'sec-mirror', 'sec-shell', 'sec-array', 'sec-smooth', 'sec-snapping'],
         ie:     ['sec-saves', 'sec-printcheck', 'sec-import', 'sec-export', 'sec-session']
       };
       // Select is the resting tab again now that it holds the object browser.
       let activePanelTab = 'select';
-      const ALL_PANELS = ['sec-select-mini','sec-primitives','sec-text3d','sec-img3d','sec-qr3d','sec-booleans','sec-fillet','sec-paint','sec-sculpt','sketch-panel','layer-panel','sec-extrude','sec-slice','sec-import','sec-export','sec-printcheck','sec-saves','sec-session','sec-workspace','sec-mirror','sec-combine','sec-measure','sec-thread','sec-shell','sec-chamfer','sec-array','sec-align','sec-smooth','sec-revolve','sec-loft','sec-mold'];
+      const ALL_PANELS = ['sec-select-mini','sec-primitives','sec-shapes','sec-mylib','sec-text3d','sec-img3d','sec-qr3d','sec-booleans','sec-fillet','sec-paint','sec-sculpt','sketch-panel','layer-panel','sec-extrude','sec-slice','sec-import','sec-export','sec-printcheck','sec-saves','sec-session','sec-snapping','sec-mirror','sec-combine','sec-measure','sec-photo3d','sec-shell','sec-array','sec-align','sec-smooth','sec-revolve','sec-loft','sec-mold'];
 
       function setActivePanelTab(tab) {
         activePanelTab = tab;
@@ -9762,14 +11521,15 @@
           if (el) el.style.display = visible.includes(id) ? '' : 'none';
         });
         const title = document.getElementById('panel-title');
-        if (title) title.textContent = { select:'Select', create:'Create', edit:'Edit', ie:'Files' }[tab] || 'Panel';
+        if (title) title.textContent = { select:'Objects', create:'Create', edit:'Edit', ie:'Files' }[tab] || 'Panel';
       }
 
       // Nice display names for the dynamic tool tab.
-      const TOOL_TAB_LABEL = { sketch: 'Sketch', sculpt: 'Sculpt', pushpull: 'Push/Pull', slice: 'Slice', fillet: 'Fillet', paint: 'Paint', measure: 'Measure' };
+      const TOOL_TAB_LABEL = { sketch: 'Sketch', sculpt: 'Sculpt', pushpull: 'Push/Pull', slice: 'Slice', mold: 'Mould', fillet: 'Round', paint: 'Paint', measure: 'Measure' };
 
       function setActiveTool(tool) {
         activeTool = tool;
+        document.getElementById('floating-hud').dataset.tool = tool;
 
         // Rail button highlight (skip the multi-select toggle, which isn't a tool)
         document.querySelectorAll('#tool-rail button[data-tool]').forEach(b => b.classList.toggle('active', b.dataset.tool === tool));
@@ -9801,7 +11561,7 @@
           hideDimOverlay();
           if (currentMode === 'sketching' || currentMode === 'arm_plane') {
             activeSketch.gridVisual.visible = false;
-            while (activeSketch.visualizerGroup.children.length) activeSketch.visualizerGroup.remove(activeSketch.visualizerGroup.children[0]);
+            finishSketchPath(); emptyGroup(activeSketch.visualizerGroup);
           }
         }
         if (tool !== 'sculpt') {
@@ -9815,23 +11575,22 @@
           const sa = document.getElementById('bld-slice-arm'); if (sa) sa.classList.remove('active');
         }
         if (tool !== 'fillet') {
-          clearFilletHighlights();
-          filletState.edges = []; filletState.picked = new Set(); filletState.hovered = -1;
+          resetFillet();
         }
         if (tool !== 'measure') { clearMeasure(); clearMeasureHover(); }
         if (tool !== 'pushpull') { clearPushPullFaceHighlight(); }
 
         // Panel title + contextual footer tip per tool
-        const TITLES = { select: 'Select', sketch: 'Sketch', sculpt: 'Sculpt', pushpull: 'Push / Pull', slice: 'Slice / Cut', mold: 'Mold / Cast', fillet: 'Fillet Edges', paint: 'Paint', measure: 'Measure' };
+        const TITLES = { select: 'Select', sketch: 'Sketch', sculpt: 'Sculpt', pushpull: 'Push / Pull', slice: 'Slice / Cut', mold: 'Mould / cast', fillet: 'Round edges', paint: 'Paint', measure: 'Measure' };
         const TAB_TITLES = { select: 'Select', create: 'Create', edit: 'Edit', ie: 'Import / Export' };
         const TIPS = {
-          select: 'Click to select. Drag the gizmo or type sizes below.',
-          sketch: 'Define a plane, draw a closed profile, then bake it into a layer.',
+          select: 'Tap to select. Drag the arrows, or type exact numbers in the bar.',
+          sketch: 'Tap a surface, draw a closed shape, then press Finish.',
           sculpt: 'Arm the brush, then drag across a surface to add or carve.',
-          pushpull: 'Pick a baked layer, set direction and distance, then apply.',
+          pushpull: 'Tap a flat face or pick a sketch, set the distance, then Apply.',
           slice: 'Arm the plane, dial in the cut, then perform the slice.',
-          mold: 'Select a solid, pick print & pour mould or silicone mould box, then generate.',
-          fillet: 'Select a solid, set the radius, then round its sharp edges.',
+          mold: 'Select a solid, pick a mould type, then generate.',
+          fillet: 'Tap edges, or a face for all its edges. Set the size, then Apply.',
           paint: 'Pick a colour, then click the model to paint it.',
           measure: 'Click two points to measure the distance between them.'
         };
@@ -9840,8 +11599,15 @@
         const ft = document.getElementById('bld-footer-tip'); if (ft) ft.textContent = TIPS[tool] || '';
 
         // Set the interaction mode
-        if (tool === 'select') { currentMode = 'select'; banner("Select — click objects to transform them."); }
-        else if (tool === 'sketch') { currentMode = 'select'; banner("Sketch — define a plane, then draw profiles."); }
+        if (tool === 'select') { currentMode = 'select'; banner('Select — tap an object to move, turn or resize it.'); }
+        else if (tool === 'sketch') {
+          transformControl.detach(); selected = [];
+          if (activeSketch.segments.length) {         // pick up an unfinished drawing
+            currentMode = 'sketching'; activeSketch.gridVisual.visible = true;
+            document.getElementById('sketch-tools').style.display = 'block';
+            setSketchTool(activeSketch.tool || 'line');
+          } else { currentMode = 'arm_plane'; renderSegments(); banner('Sketch — tap the grid or a flat face to draw on it.'); }
+        }
         else if (tool === 'sculpt') {
           currentMode = 'select'; // arms only when the brush button is pressed
           transformControl.detach(); selected = [];
@@ -9852,17 +11618,13 @@
           // Selection must stay live and clickable: the mold is generated from
           // whatever solid you have selected, so this behaves like Select.
           currentMode = 'select';
-          banner("Mold — select a solid, set the options, then Generate mold.");
+          banner('Mould — select a solid, choose the type, then Generate.');
         }
         else if (tool === 'fillet') {
           currentMode = 'select';
           transformControl.detach();
-          if (selected.length && !selected[0].userData.isSketch && selected[0].geometry) {
-            beginFilletEdgePicking();
-            banner("Fillet — click edges to pick them, then Fillet picked.");
-          } else {
-            banner("Fillet — select a solid, then click its edges.");
-          }
+          beginFilletEdgePicking();
+          banner(filletState.mesh ? 'Round edges — tap an edge, or a face for all the edges around it.' : 'Round edges — tap a solid to start.');
         }
         else if (tool === 'paint') {
           currentMode = 'select';
@@ -9876,13 +11638,13 @@
           banner("Measure — click a point, then a second point, to see the distance between them.");
         }
         else if (tool === 'pushpull') {
-          currentMode = 'select';
+          currentMode = 'select'; transformControl.detach();
           const sketches = objects.filter(o => o.userData.isSketch);
-          if (sketches.length === 0) banner("Push / Pull — first draw and bake a sketch in the Sketch tool.");
-          else banner("Push / Pull — pick a baked layer, set direction and distance, then apply.");
+          if (sketches.length === 0) banner('Push / pull — tap a flat face on a solid. Shift-tap for more.');
+          else banner('Push / pull — tap a flat face, or pick a finished sketch, then Apply.');
         }
 
-        updateStatus(); updateFloatingHUD();
+        updateStatus(); updateFloatingHUD(); renderHistoryPanel();
       }
 
       // Shows the field group that matches the active gizmo mode and fills every
@@ -9890,7 +11652,9 @@
       // reveals position (mm), roll/pitch/yaw (°), or size (mm) respectively.
       function updateFloatingHUD() {
         const hud = document.getElementById('floating-hud');
-        if (selected.length === 0) { hud.style.display = 'none'; return; }
+        // these tools use the bar whether or not anything is selected
+        const own = ['fillet', 'paint', 'slice', 'pushpull'].includes(activeTool) || (activeTool === 'sketch' && currentMode === 'sketching');
+        if (selected.length === 0) { hud.style.display = own ? 'flex' : 'none'; return; }
         hud.style.display = 'flex';
         // With 2+ objects, the gizmo drives the pivot — reflect the pivot's transform.
         const obj = (selected.length > 1 && groupPivot) ? groupPivot : selected[0];
@@ -9940,8 +11704,9 @@
           document.getElementById(id).oninput = (e) => {
             if (selected.length === 0) return;
             const v = parseFloat(e.target.value); if (isNaN(v)) return;
-            selected[0].position[axis] = v;
-            selected[0].updateMatrixWorld();
+            const o = selected.length > 1 && groupPivot ? groupPivot : selected[0];
+            o.position[axis] = v; o.updateMatrixWorld(true);
+            if (moveGizmoTarget === o) { movePivot.position.copy(o.position); movePivotLastPos.copy(o.position); movePivot.updateMatrixWorld(); }
           };
         });
         const rotMap = { 'hud-rot-x':'x', 'hud-rot-y':'y', 'hud-rot-z':'z' };
@@ -9949,8 +11714,8 @@
           document.getElementById(id).oninput = (e) => {
             if (selected.length === 0) return;
             const v = parseFloat(e.target.value); if (isNaN(v)) return;
-            selected[0].rotation[axis] = THREE.MathUtils.degToRad(v);
-            selected[0].updateMatrixWorld();
+            const o = selected.length > 1 && groupPivot ? groupPivot : selected[0];
+            o.rotation[axis] = THREE.MathUtils.degToRad(v); o.updateMatrixWorld(true);
           };
         });
         // Commit position/rotation changes to history on blur/Enter
@@ -9969,6 +11734,7 @@
         document.getElementById('bld-redo').onclick = triggerRedo;
 
         // Tool rail
+        document.getElementById('tool-add').onclick = () => { if (activeTool !== 'select') setActiveTool('select'); openBuilderDialog('shapes'); };
         document.querySelectorAll('#tool-rail button[data-tool]').forEach(b => { b.onclick = () => setActiveTool(b.dataset.tool); });
 
         function setGizmoMode(mode, btnId) {
@@ -10020,51 +11786,36 @@
           // Record what this started as. makeGeometryCSGReady() returns a plain
           // BufferGeometry, so the original type is gone by the time anything
           // wants to label it — the object browser included.
-          m.userData.name = { box:'Cube', cylinder:'Cylinder', sphere:'Sphere', cone:'Cone', wedge:'Wedge' }[t] || 'Object';
-          scene.add(m); objects.push(m); saveHistory(); updateStatus();
+          if (activeTool !== 'select') setActiveTool('select');
+          placeNewSolid(m, { box:'Cube', cylinder:'Cylinder', sphere:'Sphere', cone:'Cone', wedge:'Wedge' }[t] || 'Object');
         });
 
         document.getElementById('bld-boolean-subtract').onclick = () => executeAutoBoolean('subtract');
         document.getElementById('bld-boolean-intersect').onclick = () => executeAutoBoolean('intersect');
         document.getElementById('bld-boolean-split').onclick = () => executeAutoBoolean('split');
 
-        // Fillet
-        let filletProfile = 'round';
-        document.querySelectorAll('#fillet-profile .toggle-btn').forEach(b => b.onclick = () => {
-          document.querySelectorAll('#fillet-profile .toggle-btn').forEach(x => x.classList.toggle('active', x === b));
-          filletProfile = b.dataset.fprof;
-          document.getElementById('bld-fillet-rad-lbl').textContent = filletProfile === 'chamfer' ? 'Bevel size' : 'Radius';
-          const run = document.getElementById('bld-fillet-run');
-          if (run) run.textContent = filletProfile === 'chamfer' ? 'Chamfer picked' : 'Fillet picked';
+        // Round / bevel edges
+        document.querySelectorAll('#fillet-profile .toggle-btn, #t3-fillet-profile button').forEach(b => b.onclick = () => {
+          filletState.profile = b.dataset.fprof;
+          document.querySelectorAll('[data-fprof]').forEach(x => x.classList.toggle('active', x.dataset.fprof === filletState.profile));
+          document.getElementById('bld-fillet-rad-lbl').textContent = filletIsChamfer() ? 'Bevel size' : 'Radius';
+          filletPicksChanged();
         });
-        document.getElementById('bld-fillet-run').onclick = () => {
-          if (filletProfile === 'chamfer') {
-            const cs = document.getElementById('chamfer-size');
-            if (cs) cs.value = document.getElementById('bld-fillet-rad').value;
-            filletPickedEdges(true);
-          } else filletPickedEdges(false);
-        };
+        document.getElementById('bld-fillet-run').onclick = filletPickedEdges;
         document.getElementById('bld-fillet-clear').onclick = clearFilletPicks;
+        document.getElementById('bld-fillet-all').onclick = pickAllFilletEdges;
         document.querySelectorAll('#fillet-pickmode .toggle-btn').forEach(b => b.onclick = () => {
           document.querySelectorAll('#fillet-pickmode .toggle-btn').forEach(x => x.classList.toggle('active', x === b));
           filletPickOpts.connected = b.dataset.fpm === 'connected';
           document.getElementById('fillet-tol-row').style.display = filletPickOpts.connected ? '' : 'none';
-          filletState.hovered = -1; filletState.hoverSet = null;
         });
         document.getElementById('fillet-tol').oninput = (e) => {
           filletPickOpts.tol = +e.target.value;
           document.getElementById('fillet-tol-val').textContent = e.target.value;
-          filletState.hovered = -1; filletState.hoverSet = null;
         };
-        const filletSlider = document.getElementById('bld-fillet-rad');
-        const filletExact  = document.getElementById('bld-fillet-exact');
-        filletSlider.oninput = (e) => {
-          document.getElementById('bld-fillet-rad-val').textContent = parseFloat(e.target.value).toFixed(1) + " mm";
-          if (filletExact) filletExact.value = e.target.value;
-        };
-        if (filletExact) filletExact.oninput = (e) => {
-          const v = parseFloat(e.target.value);
-          if (!isNaN(v)) { document.getElementById('bld-fillet-rad-val').textContent = v.toFixed(1) + " mm"; if (v>=0.3 && v<=20) filletSlider.value = v; }
+        document.getElementById('bld-fillet-rad').oninput = (e) => {
+          document.getElementById('bld-fillet-rad-val').textContent = parseFloat(e.target.value).toFixed(1) + ' mm';
+          if (filletState.mesh) { updateFilletCount(); scheduleFilletPreview(); }
         };
 
         // ── Paint tool wiring ──
@@ -10162,17 +11913,12 @@
         };
         document.getElementById('bld-sculpt-subdivide').onclick = subdivideSelected;
 
-        document.getElementById('bld-plane-arm').onclick = () => { currentMode='arm_plane'; transformControl.detach(); hideDimOverlay(); banner("Select baseline grid or solid face to map drawing canvas."); };
+        document.getElementById('bld-plane-arm').onclick = () => { currentMode='arm_plane'; transformControl.detach(); hideDimOverlay(); banner('Tap the grid or a flat face to draw on it.'); };
         
-        document.querySelectorAll('.bld-sketch-tool').forEach(b => {
-          b.onclick = () => {
-            activeSketch.tempPoints = []; activeSketch.arcStage = 0; activeSketch.tool = b.dataset.stool;
-            document.querySelectorAll('.bld-sketch-tool').forEach(btn=>btn.classList.remove('active')); 
-            b.classList.add('active'); renderSegments(); hideDimOverlay();
-            if (b.dataset.stool === 'line') banner("Line — click to start, then type a length or click to place. Double-click to finish.");
-            else if (b.dataset.stool === 'fillet') banner("Round corner — set the radius, then click a corner where two lines meet.");
-          }
-        });
+        document.querySelectorAll('.bld-sketch-tool').forEach(b => { b.onclick = () => setSketchTool(b.dataset.stool); });
+        document.getElementById('t3-sketch-done').onclick = finishSketchPath;
+        document.getElementById('t3-sketch-finish').onclick = bakeSketch;
+        document.getElementById('sk-round-all').onclick = roundAllCorners;
         document.getElementById('bld-sketch-bake').onclick = bakeSketch;
 
         // Sketch snapping controls
@@ -10198,15 +11944,7 @@
 
         // Corner-fillet radius: keep slider and exact box in sync.
         const skFilletSlider = document.getElementById('sk-fillet-rad');
-        const skFilletExact  = document.getElementById('sk-fillet-exact');
-        skFilletSlider.oninput = (e) => {
-          document.getElementById('sk-fillet-rad-val').textContent = e.target.value + " mm";
-          if (skFilletExact) skFilletExact.value = e.target.value;
-        };
-        if (skFilletExact) skFilletExact.oninput = (e) => {
-          const v = parseFloat(e.target.value);
-          if (!isNaN(v)) { document.getElementById('sk-fillet-rad-val').textContent = v + " mm"; if (v >= 0.5 && v <= 40) skFilletSlider.value = v; }
-        };
+        skFilletSlider.oninput = (e) => { document.getElementById('sk-fillet-rad-val').textContent = e.target.value + ' mm'; };
 
         // Dimension box: Enter commits, Esc cancels the shape. For the rectangle,
         // Tab hops width → height; Enter from either field builds the shape.
@@ -10240,11 +11978,10 @@
           const v = parseFloat(e.target.value);
           if (!isNaN(v)) { document.getElementById('bld-exh-val').textContent = v + " mm"; if (v >= 1 && v <= 100) exhSlider.value = v; }
         };
-        document.querySelectorAll('#pushpull-dir .toggle-btn').forEach(b => {
+        document.querySelectorAll('#pushpull-dir .toggle-btn, #t3-pp-dir button').forEach(b => {
           b.onclick = () => {
             pushDir = b.dataset.dir;
-            document.querySelectorAll('#pushpull-dir .toggle-btn').forEach(x => x.classList.remove('active'));
-            b.classList.add('active');
+            document.querySelectorAll('#pushpull-dir .toggle-btn, #t3-pp-dir button').forEach(x => x.classList.toggle('active', x.dataset.dir === pushDir));
           };
         });
         document.getElementById('bld-extrude-btn').onclick = () => {
@@ -10312,7 +12049,10 @@
         // ── Image → 3D ────────────────────────────────────────────────
         const img3dZone = document.getElementById('bld-img3d-dropzone');
         const img3dInput = document.getElementById('bld-img3d-input');
-        const loadImg3d = (file) => {
+        const loadImg3d = (file, all) => {
+          // Several pictures at once means several views of one object.
+          const pics = Array.from(all || []).filter(f => f.type.startsWith('image/'));
+          if (pics.length > 1) { openBuilderDialog('photos'); addPhotos(pics); return; }
           lastImage3DFile = file;
           importImageTo3D(file);
         };
@@ -10333,18 +12073,20 @@
           el.oninput = upd; upd();
         });
         img3dZone.onclick = () => img3dInput.click();
-        img3dInput.onchange = e => { if (e.target.files.length) loadImg3d(e.target.files[0]); img3dInput.value = ''; };
+        img3dInput.onchange = e => { if (e.target.files.length) loadImg3d(e.target.files[0], e.target.files); img3dInput.value = ''; };
         ['dragenter','dragover'].forEach(ev => img3dZone.addEventListener(ev, e => { e.preventDefault(); img3dZone.classList.add('dragover'); }));
         ['dragleave','drop'].forEach(ev => img3dZone.addEventListener(ev, e => { e.preventDefault(); img3dZone.classList.remove('dragover'); }));
-        img3dZone.addEventListener('drop', e => { if (e.dataTransfer.files.length) loadImg3d(e.dataTransfer.files[0]); });
+        img3dZone.addEventListener('drop', e => { if (e.dataTransfer.files.length) loadImg3d(e.dataTransfer.files[0], e.dataTransfer.files); });
         document.getElementById('bld-img3d-regen').onclick = () => {
           if (lastImage3DFile) importImageTo3D(lastImage3DFile);
           else banner("Load an image first.");
         };
 
+        wirePhotos();
+
         // Show/hide toggles for the Image and Text panels: users can collapse them
         // to keep the sidebar tidy, or open them to set up options before importing.
-        // 3D Text, Image → 3D, Screw Thread and Shell each used to carry their own
+        // 3D Text, Image → 3D and Shell each used to carry their own
         // small show/hide button next to the standard section chevron, so those
         // headers showed two controls that did the same thing. They now collapse
         // from the header like every other section, and the helper that drove the
@@ -10403,8 +12145,9 @@
             btns.style.cssText = 'display:flex; gap:5px; flex-shrink:0;';
             const load = document.createElement('button');
             load.className = 'mini-btn'; load.textContent = 'Open';
-            load.onclick = () => {
-              if (objects.length && !confirm('Open "' + rec.name + '"? The current scene will be replaced.')) return;
+            load.onclick = async () => {
+              if (objects.length && !await msAsk({ title: 'Open “' + rec.name + '”?', text: 'It replaces what is on the plate now.', yes: 'Open' })) return;
+              if (window.closeToolDialog) closeToolDialog();
               Store.getSave(rec.id).then(full => {
                 if (!full || !full.data) return banner('⚠️ That version could not be read.');
                 restoreSession(full.data);
@@ -10413,8 +12156,8 @@
             };
             const del = document.createElement('button');
             del.className = 'mini-btn danger'; del.textContent = 'Delete';
-            del.onclick = () => {
-              if (!confirm('Delete "' + rec.name + '" permanently?')) return;
+            del.onclick = async () => {
+              if (!await msAsk({ title: 'Delete “' + rec.name + '”?', text: 'This saved version will be gone for good.', yes: 'Delete', danger: true })) return;
               Store.delSave(rec.id).then(svRefresh).catch(() => {});
             };
             btns.append(load, del);
@@ -10441,7 +12184,7 @@
           const rec = {
             id: 'sv_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
             name, savedAt: Date.now(), count: objects.length,
-            data: { v: 1, savedAt: Date.now(), objects: serializeScene() }
+            data: { v: 2, savedAt: Date.now(), objects: serializeScene() }
           };
           Store.putSave(rec)
             .then(() => { if (field) field.value = ''; svRefresh(); banner('Saved "' + name + '".'); })
@@ -10449,23 +12192,25 @@
         };
         svRefresh();
 
+        setupShapeLibrary();
+
         // ── Mould type switch ─────────────────────────────────────────────────
-        // Two different jobs share this panel: the print-and-pour mould you pour the
-        // final part straight into, and the silicone mould box you cast a rubber
-        // mould in. Only the settings that apply to the chosen one are shown.
+        // Three different jobs share this panel (see 12-mold-containment.js). Only the
+        // settings that apply to the chosen one are shown.
         let moldKind = 'block';
         const MOLD_NOTES = {
-          block: 'A printed block with your model\u2019s shape left hollow inside, a pour funnel and air vent from the top, split in two with alignment pegs. Clamp the halves together and pour resin, plaster or wax straight in.',
-          cast: 'An open box, plus a lid that holds your model hanging inside it by its pour funnel, leaving an even gap all round to fill with silicone. Once cured, cut the rubber open to free the model and cast copies in it.'
+          block: 'Print it, clamp it and pour resin, plaster or wax straight in. The app turns your part so it lifts out cleanly.',
+          tray: 'One piece with the shape sunk into the top. For flat-backed things: soap, chocolate, candles, badges and tiles. Make several at once with columns and rows.',
+          cast: 'Makes a box for pouring your own rubber mould around the part. Good for detailed shapes and undercuts, and for making many copies.'
         };
         function syncMoldKind() {
           const note = document.getElementById('mold-kind-note');
           if (note) note.textContent = MOLD_NOTES[moldKind];
-          const blockOpts = document.getElementById('block-opts'), castOpts = document.getElementById('cast-opts');
-          if (blockOpts) blockOpts.style.display = (moldKind === 'cast') ? 'none' : '';
-          if (castOpts) castOpts.style.display = (moldKind === 'cast') ? '' : 'none';
-          const go = document.getElementById('bld-mold-go');
-          if (go) go.textContent = (moldKind === 'cast') ? 'Generate silicone mould box' : 'Generate mould';
+          const show = (id, on) => { document.getElementById(id).style.display = on ? '' : 'none'; };
+          ['block', 'cast', 'tray'].forEach(k => show(k + '-opts', k === moldKind));
+          show('sprue-opts', moldKind !== 'tray');       // a tray is poured straight in, no funnel
+          document.getElementById('bld-mold-go').textContent =
+            { block: 'Generate mould', cast: 'Generate silicone mould box', tray: 'Generate tray mould' }[moldKind];
         }
         document.querySelectorAll('#mold-kind .toggle-btn').forEach(b => {
           b.onclick = () => {
@@ -10475,7 +12220,8 @@
           };
         });
         [['cast-gap','cast-gap-val',' mm'], ['cast-wall','cast-wall-val',' mm'], ['cast-base','cast-base-val',' mm'],
-         ['cast-lid','cast-lid-val',' mm'], ['cast-clear','cast-clear-val',' mm']]
+         ['cast-lid','cast-lid-val',' mm'], ['cast-clear','cast-clear-val',' mm'],
+         ['tray-wall','tray-wall-val',' mm'], ['tray-floor','tray-floor-val',' mm'], ['tray-cols','tray-cols-val',''], ['tray-rows','tray-rows-val','']]
           .forEach(([id, vid, suf]) => {
             const el = document.getElementById(id), out = document.getElementById(vid);
             if (!el || !out) return;
@@ -10553,32 +12299,18 @@
         };
 
         // ── Export ────────────────────────────────────────────────────
-        document.getElementById('bld-repair-mesh').onclick = repairModelMeshes;
+        ['bld-repair-mesh', 'bld-fix', 'ob-fix'].forEach(id => { document.getElementById(id).onclick = () => fixModel(); });
         document.getElementById('bld-export-stl').onclick = exportSTL;
         document.getElementById('bld-export-obj').onclick = exportOBJ;
         document.getElementById('bld-export-3mf').onclick = export3MF;
 
         // ── Session (auto-save / crash recovery) ──
-        const sessSave = document.getElementById('bld-session-save');
-        if (sessSave) sessSave.onclick = () => { saveSession(); banner("Session saved to this device."); };
-        const sessClear = document.getElementById('bld-session-clear');
-        if (sessClear) sessClear.onclick = () => {
-          if (!confirm("Delete the auto-saved session and clear everything on screen?\n\nThis can't be undone.")) return;
-          objects.slice().forEach(o => scene.remove(o));
-          objects = []; selected = []; transformControl.detach();
-          historyTimeline = []; historyIndex = -1;
-          clearSession();
-          saveHistory(); updateStatus(); updateFloatingHUD();
-          banner("Scene cleared and saved session deleted.");
-        };
+        document.getElementById('bld-session-save').onclick = COMMANDS.save;
+        document.getElementById('bld-session-clear').onclick = newScene;
         updateSessionStatus();
         setInterval(updateSessionStatus, 15000);
 
         document.getElementById('bld-duplicate').onclick = duplicateSelected;
-        const frameSelBtn = document.getElementById('bld-frame-sel');
-        if (frameSelBtn) frameSelBtn.onclick = () => frameObjects(selected);
-        const frameAllBtn = document.getElementById('bld-frame-all');
-        if (frameAllBtn) frameAllBtn.onclick = () => frameObjects(null);
         document.getElementById('bld-settle').onclick = settleSelected;
         document.getElementById('bld-centre').onclick = centreSelected;
         document.getElementById('bld-delete').onclick = deleteSelected;
@@ -10594,40 +12326,6 @@
           btn.textContent = 'Keep original: ' + (mirrorKeepOriginal ? 'on' : 'off');
         };
         document.getElementById('bld-measure-clear').onclick = () => { clearMeasure(); banner("Measurement cleared."); };
-
-        // ── Screw Thread ──────────────────────────────────────────────
-        const linkSliderExact = (sliderId, exactId, valId, unit, decimals=1) => {
-          const slider = document.getElementById(sliderId);
-          const exact = document.getElementById(exactId);
-          const val = document.getElementById(valId);
-          if (!slider) return;
-          slider.oninput = e => {
-            const v = parseFloat(e.target.value);
-            if (val) val.textContent = v.toFixed(decimals) + (unit ? ' ' + unit : '');
-            if (exact) exact.value = v;
-          };
-          if (exact) exact.oninput = e => {
-            const v = parseFloat(e.target.value);
-            if (!isNaN(v)) { if (val) val.textContent = v.toFixed(decimals) + (unit ? ' ' + unit : ''); if (v >= slider.min && v <= slider.max) slider.value = v; }
-          };
-        };
-        linkSliderExact('thread-dia', 'thread-dia-exact', 'thread-dia-val', 'mm', 1);
-        linkSliderExact('thread-pitch', 'thread-pitch-exact', 'thread-pitch-val', 'mm', 1);
-        linkSliderExact('thread-len', 'thread-len-exact', 'thread-len-val', 'mm', 0);
-        document.querySelectorAll('#thread-type .toggle-btn').forEach(b => {
-          b.onclick = () => {
-            document.querySelectorAll('#thread-type .toggle-btn').forEach(x => x.classList.remove('active'));
-            b.classList.add('active');
-            const help = document.getElementById('thread-type-help');
-            if (help) help.textContent = b.dataset.tt === 'internal'
-              ? 'A cutting tool for a threaded hole. Position it where the hole goes, select it and your part, then Booleans → Cut to leave threads inside the hole (like a nut).'
-              : 'A threaded rod — like a bolt or screw. Use it as-is, or combine it with your part.';
-          };
-        });
-        document.querySelectorAll('#thread-hand .toggle-btn').forEach(b => {
-          b.onclick = () => { document.querySelectorAll('#thread-hand .toggle-btn').forEach(x => x.classList.remove('active')); b.classList.add('active'); };
-        });
-        document.getElementById('bld-thread-run').onclick = createScrewThread;
 
         document.getElementById('bld-group').onclick = groupSelected;
         document.getElementById('bld-ungroup').onclick = ungroupSelected;
@@ -10645,7 +12343,7 @@
           centerSnapEnabled = !centerSnapEnabled;
           const btn = e.currentTarget;
           btn.classList.toggle('active', centerSnapEnabled);
-          btn.innerHTML = btn.innerHTML.replace(/Center\/inline snap: (on|off)/, 'Center/inline snap: ' + (centerSnapEnabled ? 'on' : 'off'));
+          btn.innerHTML = btn.innerHTML.replace(/Line-up snap: (on|off)/, 'Line-up snap: ' + (centerSnapEnabled ? 'on' : 'off'));
           banner(centerSnapEnabled ? "Center/inline snapping on — drag a solid so its middle lines up with another." : "Center/inline snapping off.");
         };
 
@@ -10654,10 +12352,6 @@
         document.getElementById('shell-thick').oninput = e => document.getElementById('shell-thick-val').textContent = e.target.value + ' mm';
         document.getElementById('bld-shell-run').onclick = () => shellSelected(parseFloat(document.getElementById('shell-thick').value));
 
-        // Chamfer
-        document.getElementById('chamfer-size').oninput = e => document.getElementById('chamfer-size-val').textContent = e.target.value + ' mm';
-        document.getElementById('bld-chamfer-pick').onclick = () => { setActiveTool('fillet'); banner("Pick edges with the Fillet tool, then come back and Chamfer."); };
-        document.getElementById('bld-chamfer-run').onclick = () => chamferPickedEdges();
 
         // Array
         document.querySelectorAll('#array-type .toggle-btn').forEach(b => b.onclick = () => {
@@ -10740,8 +12434,6 @@
             setActivePanelTab(b.dataset.tab);
           }
         });
-        document.getElementById('bld-select-all').onclick = selectAllObjects;
-        document.getElementById('bld-select-none').onclick = clearSelection;
         const container = document.getElementById('bld-viewport');
         window.addEventListener('resize', () => { camera.aspect = container.clientWidth/container.clientHeight; camera.updateProjectionMatrix(); renderer.setSize(container.clientWidth, container.clientHeight); });
       }
@@ -10749,21 +12441,14 @@
       function updateStatus() { 
         document.getElementById('bld-count').textContent=objects.length; 
         const n = selected.length;
+        document.body.dataset.sel = n;
         document.getElementById('bld-sel').textContent = n === 0 ? "none" : (n === 1 ? "1 item" : n + " items");
         const mc = document.getElementById('multiselect-count'); if (mc) mc.textContent = n;
         const smc = document.getElementById('select-mini-count'); if (smc) smc.textContent = n;
-        // The Object (duplicate/delete) panel only makes sense once something is
-        // selected — and only for tools whose panel set includes it at all.
-        const wsEl = document.getElementById('sec-workspace');
-        if (wsEl) {
-          const toolShowsIt = activeTool === 'select'
-            ? (TAB_PANELS[activePanelTab] || []).includes('sec-workspace')
-            : (TOOL_PANELS[activeTool] || []).includes('sec-workspace');
-          wsEl.style.display = (toolShowsIt && n > 0) ? '' : 'none';
-        }
         updateLayersUI();
         // Keep the object browser in step with the scene.
         if (window.renderObjectBrowser) renderObjectBrowser();
+        checkPartsSoon();
       }
       function banner(msg) {
         const el=document.getElementById('bld-banner');

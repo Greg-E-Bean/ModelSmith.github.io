@@ -3,12 +3,12 @@
       // Which sidebar sections are visible for each tool. Shared sections
       // (layers, extrude, import/export, workspace) always stay available.
       const TOOL_PANELS = {
-        sketch: ['sketch-panel', 'layer-panel', 'sec-array'],
+        sketch: ['sketch-panel', 'layer-panel'],
         sculpt: ['sec-sculpt', 'sec-smooth'],
         pushpull: ['layer-panel', 'sec-extrude', 'sec-revolve', 'sec-loft'],
         slice:  ['sec-slice'],
         mold:   ['sec-mold'],
-        fillet: ['sec-fillet', 'sec-chamfer'],
+        fillet: ['sec-fillet'],
         paint: ['sec-paint'],
         measure: ['sec-measure']
       };
@@ -16,14 +16,14 @@
       // groups depending on which tab is chosen — instead of dumping every
       // section on screen at once.
       const TAB_PANELS = {
-        select: ['sec-select-mini', 'sec-workspace', 'sec-align'],
-        create: ['sec-primitives', 'sec-text3d', 'sec-img3d', 'sec-thread', 'sec-qr3d'],
-        edit:   ['sec-mirror', 'sec-combine', 'sec-booleans', 'sec-shell', 'sec-array'],
+        select: ['sec-select-mini', 'sec-align'],
+        create: ['sec-primitives', 'sec-shapes', 'sec-mylib', 'sec-text3d', 'sec-img3d', 'sec-photo3d', 'sec-qr3d', 'sec-revolve', 'sec-loft'],
+        edit:   ['sec-combine', 'sec-booleans', 'sec-mirror', 'sec-shell', 'sec-array', 'sec-smooth', 'sec-snapping'],
         ie:     ['sec-saves', 'sec-printcheck', 'sec-import', 'sec-export', 'sec-session']
       };
       // Select is the resting tab again now that it holds the object browser.
       let activePanelTab = 'select';
-      const ALL_PANELS = ['sec-select-mini','sec-primitives','sec-text3d','sec-img3d','sec-qr3d','sec-booleans','sec-fillet','sec-paint','sec-sculpt','sketch-panel','layer-panel','sec-extrude','sec-slice','sec-import','sec-export','sec-printcheck','sec-saves','sec-session','sec-workspace','sec-mirror','sec-combine','sec-measure','sec-thread','sec-shell','sec-chamfer','sec-array','sec-align','sec-smooth','sec-revolve','sec-loft','sec-mold'];
+      const ALL_PANELS = ['sec-select-mini','sec-primitives','sec-shapes','sec-mylib','sec-text3d','sec-img3d','sec-qr3d','sec-booleans','sec-fillet','sec-paint','sec-sculpt','sketch-panel','layer-panel','sec-extrude','sec-slice','sec-import','sec-export','sec-printcheck','sec-saves','sec-session','sec-snapping','sec-mirror','sec-combine','sec-measure','sec-photo3d','sec-shell','sec-array','sec-align','sec-smooth','sec-revolve','sec-loft','sec-mold'];
 
       function setActivePanelTab(tab) {
         activePanelTab = tab;
@@ -39,14 +39,15 @@
           if (el) el.style.display = visible.includes(id) ? '' : 'none';
         });
         const title = document.getElementById('panel-title');
-        if (title) title.textContent = { select:'Select', create:'Create', edit:'Edit', ie:'Files' }[tab] || 'Panel';
+        if (title) title.textContent = { select:'Objects', create:'Create', edit:'Edit', ie:'Files' }[tab] || 'Panel';
       }
 
       // Nice display names for the dynamic tool tab.
-      const TOOL_TAB_LABEL = { sketch: 'Sketch', sculpt: 'Sculpt', pushpull: 'Push/Pull', slice: 'Slice', fillet: 'Fillet', paint: 'Paint', measure: 'Measure' };
+      const TOOL_TAB_LABEL = { sketch: 'Sketch', sculpt: 'Sculpt', pushpull: 'Push/Pull', slice: 'Slice', mold: 'Mould', fillet: 'Round', paint: 'Paint', measure: 'Measure' };
 
       function setActiveTool(tool) {
         activeTool = tool;
+        document.getElementById('floating-hud').dataset.tool = tool;
 
         // Rail button highlight (skip the multi-select toggle, which isn't a tool)
         document.querySelectorAll('#tool-rail button[data-tool]').forEach(b => b.classList.toggle('active', b.dataset.tool === tool));
@@ -78,7 +79,7 @@
           hideDimOverlay();
           if (currentMode === 'sketching' || currentMode === 'arm_plane') {
             activeSketch.gridVisual.visible = false;
-            while (activeSketch.visualizerGroup.children.length) activeSketch.visualizerGroup.remove(activeSketch.visualizerGroup.children[0]);
+            finishSketchPath(); emptyGroup(activeSketch.visualizerGroup);
           }
         }
         if (tool !== 'sculpt') {
@@ -92,23 +93,22 @@
           const sa = document.getElementById('bld-slice-arm'); if (sa) sa.classList.remove('active');
         }
         if (tool !== 'fillet') {
-          clearFilletHighlights();
-          filletState.edges = []; filletState.picked = new Set(); filletState.hovered = -1;
+          resetFillet();
         }
         if (tool !== 'measure') { clearMeasure(); clearMeasureHover(); }
         if (tool !== 'pushpull') { clearPushPullFaceHighlight(); }
 
         // Panel title + contextual footer tip per tool
-        const TITLES = { select: 'Select', sketch: 'Sketch', sculpt: 'Sculpt', pushpull: 'Push / Pull', slice: 'Slice / Cut', mold: 'Mold / Cast', fillet: 'Fillet Edges', paint: 'Paint', measure: 'Measure' };
+        const TITLES = { select: 'Select', sketch: 'Sketch', sculpt: 'Sculpt', pushpull: 'Push / Pull', slice: 'Slice / Cut', mold: 'Mould / cast', fillet: 'Round edges', paint: 'Paint', measure: 'Measure' };
         const TAB_TITLES = { select: 'Select', create: 'Create', edit: 'Edit', ie: 'Import / Export' };
         const TIPS = {
-          select: 'Click to select. Drag the gizmo or type sizes below.',
-          sketch: 'Define a plane, draw a closed profile, then bake it into a layer.',
+          select: 'Tap to select. Drag the arrows, or type exact numbers in the bar.',
+          sketch: 'Tap a surface, draw a closed shape, then press Finish.',
           sculpt: 'Arm the brush, then drag across a surface to add or carve.',
-          pushpull: 'Pick a baked layer, set direction and distance, then apply.',
+          pushpull: 'Tap a flat face or pick a sketch, set the distance, then Apply.',
           slice: 'Arm the plane, dial in the cut, then perform the slice.',
-          mold: 'Select a solid, pick print & pour mould or silicone mould box, then generate.',
-          fillet: 'Select a solid, set the radius, then round its sharp edges.',
+          mold: 'Select a solid, pick a mould type, then generate.',
+          fillet: 'Tap edges, or a face for all its edges. Set the size, then Apply.',
           paint: 'Pick a colour, then click the model to paint it.',
           measure: 'Click two points to measure the distance between them.'
         };
@@ -117,8 +117,15 @@
         const ft = document.getElementById('bld-footer-tip'); if (ft) ft.textContent = TIPS[tool] || '';
 
         // Set the interaction mode
-        if (tool === 'select') { currentMode = 'select'; banner("Select — click objects to transform them."); }
-        else if (tool === 'sketch') { currentMode = 'select'; banner("Sketch — define a plane, then draw profiles."); }
+        if (tool === 'select') { currentMode = 'select'; banner('Select — tap an object to move, turn or resize it.'); }
+        else if (tool === 'sketch') {
+          transformControl.detach(); selected = [];
+          if (activeSketch.segments.length) {         // pick up an unfinished drawing
+            currentMode = 'sketching'; activeSketch.gridVisual.visible = true;
+            document.getElementById('sketch-tools').style.display = 'block';
+            setSketchTool(activeSketch.tool || 'line');
+          } else { currentMode = 'arm_plane'; renderSegments(); banner('Sketch — tap the grid or a flat face to draw on it.'); }
+        }
         else if (tool === 'sculpt') {
           currentMode = 'select'; // arms only when the brush button is pressed
           transformControl.detach(); selected = [];
@@ -129,17 +136,13 @@
           // Selection must stay live and clickable: the mold is generated from
           // whatever solid you have selected, so this behaves like Select.
           currentMode = 'select';
-          banner("Mold — select a solid, set the options, then Generate mold.");
+          banner('Mould — select a solid, choose the type, then Generate.');
         }
         else if (tool === 'fillet') {
           currentMode = 'select';
           transformControl.detach();
-          if (selected.length && !selected[0].userData.isSketch && selected[0].geometry) {
-            beginFilletEdgePicking();
-            banner("Fillet — click edges to pick them, then Fillet picked.");
-          } else {
-            banner("Fillet — select a solid, then click its edges.");
-          }
+          beginFilletEdgePicking();
+          banner(filletState.mesh ? 'Round edges — tap an edge, or a face for all the edges around it.' : 'Round edges — tap a solid to start.');
         }
         else if (tool === 'paint') {
           currentMode = 'select';
@@ -153,13 +156,13 @@
           banner("Measure — click a point, then a second point, to see the distance between them.");
         }
         else if (tool === 'pushpull') {
-          currentMode = 'select';
+          currentMode = 'select'; transformControl.detach();
           const sketches = objects.filter(o => o.userData.isSketch);
-          if (sketches.length === 0) banner("Push / Pull — first draw and bake a sketch in the Sketch tool.");
-          else banner("Push / Pull — pick a baked layer, set direction and distance, then apply.");
+          if (sketches.length === 0) banner('Push / pull — tap a flat face on a solid. Shift-tap for more.');
+          else banner('Push / pull — tap a flat face, or pick a finished sketch, then Apply.');
         }
 
-        updateStatus(); updateFloatingHUD();
+        updateStatus(); updateFloatingHUD(); renderHistoryPanel();
       }
 
       // Shows the field group that matches the active gizmo mode and fills every
@@ -167,7 +170,9 @@
       // reveals position (mm), roll/pitch/yaw (°), or size (mm) respectively.
       function updateFloatingHUD() {
         const hud = document.getElementById('floating-hud');
-        if (selected.length === 0) { hud.style.display = 'none'; return; }
+        // these tools use the bar whether or not anything is selected
+        const own = ['fillet', 'paint', 'slice', 'pushpull'].includes(activeTool) || (activeTool === 'sketch' && currentMode === 'sketching');
+        if (selected.length === 0) { hud.style.display = own ? 'flex' : 'none'; return; }
         hud.style.display = 'flex';
         // With 2+ objects, the gizmo drives the pivot — reflect the pivot's transform.
         const obj = (selected.length > 1 && groupPivot) ? groupPivot : selected[0];
@@ -217,8 +222,9 @@
           document.getElementById(id).oninput = (e) => {
             if (selected.length === 0) return;
             const v = parseFloat(e.target.value); if (isNaN(v)) return;
-            selected[0].position[axis] = v;
-            selected[0].updateMatrixWorld();
+            const o = selected.length > 1 && groupPivot ? groupPivot : selected[0];
+            o.position[axis] = v; o.updateMatrixWorld(true);
+            if (moveGizmoTarget === o) { movePivot.position.copy(o.position); movePivotLastPos.copy(o.position); movePivot.updateMatrixWorld(); }
           };
         });
         const rotMap = { 'hud-rot-x':'x', 'hud-rot-y':'y', 'hud-rot-z':'z' };
@@ -226,8 +232,8 @@
           document.getElementById(id).oninput = (e) => {
             if (selected.length === 0) return;
             const v = parseFloat(e.target.value); if (isNaN(v)) return;
-            selected[0].rotation[axis] = THREE.MathUtils.degToRad(v);
-            selected[0].updateMatrixWorld();
+            const o = selected.length > 1 && groupPivot ? groupPivot : selected[0];
+            o.rotation[axis] = THREE.MathUtils.degToRad(v); o.updateMatrixWorld(true);
           };
         });
         // Commit position/rotation changes to history on blur/Enter
@@ -246,6 +252,7 @@
         document.getElementById('bld-redo').onclick = triggerRedo;
 
         // Tool rail
+        document.getElementById('tool-add').onclick = () => { if (activeTool !== 'select') setActiveTool('select'); openBuilderDialog('shapes'); };
         document.querySelectorAll('#tool-rail button[data-tool]').forEach(b => { b.onclick = () => setActiveTool(b.dataset.tool); });
 
         function setGizmoMode(mode, btnId) {
@@ -297,51 +304,36 @@
           // Record what this started as. makeGeometryCSGReady() returns a plain
           // BufferGeometry, so the original type is gone by the time anything
           // wants to label it — the object browser included.
-          m.userData.name = { box:'Cube', cylinder:'Cylinder', sphere:'Sphere', cone:'Cone', wedge:'Wedge' }[t] || 'Object';
-          scene.add(m); objects.push(m); saveHistory(); updateStatus();
+          if (activeTool !== 'select') setActiveTool('select');
+          placeNewSolid(m, { box:'Cube', cylinder:'Cylinder', sphere:'Sphere', cone:'Cone', wedge:'Wedge' }[t] || 'Object');
         });
 
         document.getElementById('bld-boolean-subtract').onclick = () => executeAutoBoolean('subtract');
         document.getElementById('bld-boolean-intersect').onclick = () => executeAutoBoolean('intersect');
         document.getElementById('bld-boolean-split').onclick = () => executeAutoBoolean('split');
 
-        // Fillet
-        let filletProfile = 'round';
-        document.querySelectorAll('#fillet-profile .toggle-btn').forEach(b => b.onclick = () => {
-          document.querySelectorAll('#fillet-profile .toggle-btn').forEach(x => x.classList.toggle('active', x === b));
-          filletProfile = b.dataset.fprof;
-          document.getElementById('bld-fillet-rad-lbl').textContent = filletProfile === 'chamfer' ? 'Bevel size' : 'Radius';
-          const run = document.getElementById('bld-fillet-run');
-          if (run) run.textContent = filletProfile === 'chamfer' ? 'Chamfer picked' : 'Fillet picked';
+        // Round / bevel edges
+        document.querySelectorAll('#fillet-profile .toggle-btn, #t3-fillet-profile button').forEach(b => b.onclick = () => {
+          filletState.profile = b.dataset.fprof;
+          document.querySelectorAll('[data-fprof]').forEach(x => x.classList.toggle('active', x.dataset.fprof === filletState.profile));
+          document.getElementById('bld-fillet-rad-lbl').textContent = filletIsChamfer() ? 'Bevel size' : 'Radius';
+          filletPicksChanged();
         });
-        document.getElementById('bld-fillet-run').onclick = () => {
-          if (filletProfile === 'chamfer') {
-            const cs = document.getElementById('chamfer-size');
-            if (cs) cs.value = document.getElementById('bld-fillet-rad').value;
-            filletPickedEdges(true);
-          } else filletPickedEdges(false);
-        };
+        document.getElementById('bld-fillet-run').onclick = filletPickedEdges;
         document.getElementById('bld-fillet-clear').onclick = clearFilletPicks;
+        document.getElementById('bld-fillet-all').onclick = pickAllFilletEdges;
         document.querySelectorAll('#fillet-pickmode .toggle-btn').forEach(b => b.onclick = () => {
           document.querySelectorAll('#fillet-pickmode .toggle-btn').forEach(x => x.classList.toggle('active', x === b));
           filletPickOpts.connected = b.dataset.fpm === 'connected';
           document.getElementById('fillet-tol-row').style.display = filletPickOpts.connected ? '' : 'none';
-          filletState.hovered = -1; filletState.hoverSet = null;
         });
         document.getElementById('fillet-tol').oninput = (e) => {
           filletPickOpts.tol = +e.target.value;
           document.getElementById('fillet-tol-val').textContent = e.target.value;
-          filletState.hovered = -1; filletState.hoverSet = null;
         };
-        const filletSlider = document.getElementById('bld-fillet-rad');
-        const filletExact  = document.getElementById('bld-fillet-exact');
-        filletSlider.oninput = (e) => {
-          document.getElementById('bld-fillet-rad-val').textContent = parseFloat(e.target.value).toFixed(1) + " mm";
-          if (filletExact) filletExact.value = e.target.value;
-        };
-        if (filletExact) filletExact.oninput = (e) => {
-          const v = parseFloat(e.target.value);
-          if (!isNaN(v)) { document.getElementById('bld-fillet-rad-val').textContent = v.toFixed(1) + " mm"; if (v>=0.3 && v<=20) filletSlider.value = v; }
+        document.getElementById('bld-fillet-rad').oninput = (e) => {
+          document.getElementById('bld-fillet-rad-val').textContent = parseFloat(e.target.value).toFixed(1) + ' mm';
+          if (filletState.mesh) { updateFilletCount(); scheduleFilletPreview(); }
         };
 
         // ── Paint tool wiring ──
@@ -439,17 +431,12 @@
         };
         document.getElementById('bld-sculpt-subdivide').onclick = subdivideSelected;
 
-        document.getElementById('bld-plane-arm').onclick = () => { currentMode='arm_plane'; transformControl.detach(); hideDimOverlay(); banner("Select baseline grid or solid face to map drawing canvas."); };
+        document.getElementById('bld-plane-arm').onclick = () => { currentMode='arm_plane'; transformControl.detach(); hideDimOverlay(); banner('Tap the grid or a flat face to draw on it.'); };
         
-        document.querySelectorAll('.bld-sketch-tool').forEach(b => {
-          b.onclick = () => {
-            activeSketch.tempPoints = []; activeSketch.arcStage = 0; activeSketch.tool = b.dataset.stool;
-            document.querySelectorAll('.bld-sketch-tool').forEach(btn=>btn.classList.remove('active')); 
-            b.classList.add('active'); renderSegments(); hideDimOverlay();
-            if (b.dataset.stool === 'line') banner("Line — click to start, then type a length or click to place. Double-click to finish.");
-            else if (b.dataset.stool === 'fillet') banner("Round corner — set the radius, then click a corner where two lines meet.");
-          }
-        });
+        document.querySelectorAll('.bld-sketch-tool').forEach(b => { b.onclick = () => setSketchTool(b.dataset.stool); });
+        document.getElementById('t3-sketch-done').onclick = finishSketchPath;
+        document.getElementById('t3-sketch-finish').onclick = bakeSketch;
+        document.getElementById('sk-round-all').onclick = roundAllCorners;
         document.getElementById('bld-sketch-bake').onclick = bakeSketch;
 
         // Sketch snapping controls
@@ -475,15 +462,7 @@
 
         // Corner-fillet radius: keep slider and exact box in sync.
         const skFilletSlider = document.getElementById('sk-fillet-rad');
-        const skFilletExact  = document.getElementById('sk-fillet-exact');
-        skFilletSlider.oninput = (e) => {
-          document.getElementById('sk-fillet-rad-val').textContent = e.target.value + " mm";
-          if (skFilletExact) skFilletExact.value = e.target.value;
-        };
-        if (skFilletExact) skFilletExact.oninput = (e) => {
-          const v = parseFloat(e.target.value);
-          if (!isNaN(v)) { document.getElementById('sk-fillet-rad-val').textContent = v + " mm"; if (v >= 0.5 && v <= 40) skFilletSlider.value = v; }
-        };
+        skFilletSlider.oninput = (e) => { document.getElementById('sk-fillet-rad-val').textContent = e.target.value + ' mm'; };
 
         // Dimension box: Enter commits, Esc cancels the shape. For the rectangle,
         // Tab hops width → height; Enter from either field builds the shape.
@@ -517,11 +496,10 @@
           const v = parseFloat(e.target.value);
           if (!isNaN(v)) { document.getElementById('bld-exh-val').textContent = v + " mm"; if (v >= 1 && v <= 100) exhSlider.value = v; }
         };
-        document.querySelectorAll('#pushpull-dir .toggle-btn').forEach(b => {
+        document.querySelectorAll('#pushpull-dir .toggle-btn, #t3-pp-dir button').forEach(b => {
           b.onclick = () => {
             pushDir = b.dataset.dir;
-            document.querySelectorAll('#pushpull-dir .toggle-btn').forEach(x => x.classList.remove('active'));
-            b.classList.add('active');
+            document.querySelectorAll('#pushpull-dir .toggle-btn, #t3-pp-dir button').forEach(x => x.classList.toggle('active', x.dataset.dir === pushDir));
           };
         });
         document.getElementById('bld-extrude-btn').onclick = () => {
@@ -589,7 +567,10 @@
         // ── Image → 3D ────────────────────────────────────────────────
         const img3dZone = document.getElementById('bld-img3d-dropzone');
         const img3dInput = document.getElementById('bld-img3d-input');
-        const loadImg3d = (file) => {
+        const loadImg3d = (file, all) => {
+          // Several pictures at once means several views of one object.
+          const pics = Array.from(all || []).filter(f => f.type.startsWith('image/'));
+          if (pics.length > 1) { openBuilderDialog('photos'); addPhotos(pics); return; }
           lastImage3DFile = file;
           importImageTo3D(file);
         };
@@ -610,18 +591,20 @@
           el.oninput = upd; upd();
         });
         img3dZone.onclick = () => img3dInput.click();
-        img3dInput.onchange = e => { if (e.target.files.length) loadImg3d(e.target.files[0]); img3dInput.value = ''; };
+        img3dInput.onchange = e => { if (e.target.files.length) loadImg3d(e.target.files[0], e.target.files); img3dInput.value = ''; };
         ['dragenter','dragover'].forEach(ev => img3dZone.addEventListener(ev, e => { e.preventDefault(); img3dZone.classList.add('dragover'); }));
         ['dragleave','drop'].forEach(ev => img3dZone.addEventListener(ev, e => { e.preventDefault(); img3dZone.classList.remove('dragover'); }));
-        img3dZone.addEventListener('drop', e => { if (e.dataTransfer.files.length) loadImg3d(e.dataTransfer.files[0]); });
+        img3dZone.addEventListener('drop', e => { if (e.dataTransfer.files.length) loadImg3d(e.dataTransfer.files[0], e.dataTransfer.files); });
         document.getElementById('bld-img3d-regen').onclick = () => {
           if (lastImage3DFile) importImageTo3D(lastImage3DFile);
           else banner("Load an image first.");
         };
 
+        wirePhotos();
+
         // Show/hide toggles for the Image and Text panels: users can collapse them
         // to keep the sidebar tidy, or open them to set up options before importing.
-        // 3D Text, Image → 3D, Screw Thread and Shell each used to carry their own
+        // 3D Text, Image → 3D and Shell each used to carry their own
         // small show/hide button next to the standard section chevron, so those
         // headers showed two controls that did the same thing. They now collapse
         // from the header like every other section, and the helper that drove the
@@ -680,8 +663,9 @@
             btns.style.cssText = 'display:flex; gap:5px; flex-shrink:0;';
             const load = document.createElement('button');
             load.className = 'mini-btn'; load.textContent = 'Open';
-            load.onclick = () => {
-              if (objects.length && !confirm('Open "' + rec.name + '"? The current scene will be replaced.')) return;
+            load.onclick = async () => {
+              if (objects.length && !await msAsk({ title: 'Open “' + rec.name + '”?', text: 'It replaces what is on the plate now.', yes: 'Open' })) return;
+              if (window.closeToolDialog) closeToolDialog();
               Store.getSave(rec.id).then(full => {
                 if (!full || !full.data) return banner('⚠️ That version could not be read.');
                 restoreSession(full.data);
@@ -690,8 +674,8 @@
             };
             const del = document.createElement('button');
             del.className = 'mini-btn danger'; del.textContent = 'Delete';
-            del.onclick = () => {
-              if (!confirm('Delete "' + rec.name + '" permanently?')) return;
+            del.onclick = async () => {
+              if (!await msAsk({ title: 'Delete “' + rec.name + '”?', text: 'This saved version will be gone for good.', yes: 'Delete', danger: true })) return;
               Store.delSave(rec.id).then(svRefresh).catch(() => {});
             };
             btns.append(load, del);
@@ -718,7 +702,7 @@
           const rec = {
             id: 'sv_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
             name, savedAt: Date.now(), count: objects.length,
-            data: { v: 1, savedAt: Date.now(), objects: serializeScene() }
+            data: { v: 2, savedAt: Date.now(), objects: serializeScene() }
           };
           Store.putSave(rec)
             .then(() => { if (field) field.value = ''; svRefresh(); banner('Saved "' + name + '".'); })
@@ -726,23 +710,25 @@
         };
         svRefresh();
 
+        setupShapeLibrary();
+
         // ── Mould type switch ─────────────────────────────────────────────────
-        // Two different jobs share this panel: the print-and-pour mould you pour the
-        // final part straight into, and the silicone mould box you cast a rubber
-        // mould in. Only the settings that apply to the chosen one are shown.
+        // Three different jobs share this panel (see 12-mold-containment.js). Only the
+        // settings that apply to the chosen one are shown.
         let moldKind = 'block';
         const MOLD_NOTES = {
-          block: 'A printed block with your model\u2019s shape left hollow inside, a pour funnel and air vent from the top, split in two with alignment pegs. Clamp the halves together and pour resin, plaster or wax straight in.',
-          cast: 'An open box, plus a lid that holds your model hanging inside it by its pour funnel, leaving an even gap all round to fill with silicone. Once cured, cut the rubber open to free the model and cast copies in it.'
+          block: 'Print it, clamp it and pour resin, plaster or wax straight in. The app turns your part so it lifts out cleanly.',
+          tray: 'One piece with the shape sunk into the top. For flat-backed things: soap, chocolate, candles, badges and tiles. Make several at once with columns and rows.',
+          cast: 'Makes a box for pouring your own rubber mould around the part. Good for detailed shapes and undercuts, and for making many copies.'
         };
         function syncMoldKind() {
           const note = document.getElementById('mold-kind-note');
           if (note) note.textContent = MOLD_NOTES[moldKind];
-          const blockOpts = document.getElementById('block-opts'), castOpts = document.getElementById('cast-opts');
-          if (blockOpts) blockOpts.style.display = (moldKind === 'cast') ? 'none' : '';
-          if (castOpts) castOpts.style.display = (moldKind === 'cast') ? '' : 'none';
-          const go = document.getElementById('bld-mold-go');
-          if (go) go.textContent = (moldKind === 'cast') ? 'Generate silicone mould box' : 'Generate mould';
+          const show = (id, on) => { document.getElementById(id).style.display = on ? '' : 'none'; };
+          ['block', 'cast', 'tray'].forEach(k => show(k + '-opts', k === moldKind));
+          show('sprue-opts', moldKind !== 'tray');       // a tray is poured straight in, no funnel
+          document.getElementById('bld-mold-go').textContent =
+            { block: 'Generate mould', cast: 'Generate silicone mould box', tray: 'Generate tray mould' }[moldKind];
         }
         document.querySelectorAll('#mold-kind .toggle-btn').forEach(b => {
           b.onclick = () => {
@@ -752,7 +738,8 @@
           };
         });
         [['cast-gap','cast-gap-val',' mm'], ['cast-wall','cast-wall-val',' mm'], ['cast-base','cast-base-val',' mm'],
-         ['cast-lid','cast-lid-val',' mm'], ['cast-clear','cast-clear-val',' mm']]
+         ['cast-lid','cast-lid-val',' mm'], ['cast-clear','cast-clear-val',' mm'],
+         ['tray-wall','tray-wall-val',' mm'], ['tray-floor','tray-floor-val',' mm'], ['tray-cols','tray-cols-val',''], ['tray-rows','tray-rows-val','']]
           .forEach(([id, vid, suf]) => {
             const el = document.getElementById(id), out = document.getElementById(vid);
             if (!el || !out) return;
@@ -830,32 +817,18 @@
         };
 
         // ── Export ────────────────────────────────────────────────────
-        document.getElementById('bld-repair-mesh').onclick = repairModelMeshes;
+        ['bld-repair-mesh', 'bld-fix', 'ob-fix'].forEach(id => { document.getElementById(id).onclick = () => fixModel(); });
         document.getElementById('bld-export-stl').onclick = exportSTL;
         document.getElementById('bld-export-obj').onclick = exportOBJ;
         document.getElementById('bld-export-3mf').onclick = export3MF;
 
         // ── Session (auto-save / crash recovery) ──
-        const sessSave = document.getElementById('bld-session-save');
-        if (sessSave) sessSave.onclick = () => { saveSession(); banner("Session saved to this device."); };
-        const sessClear = document.getElementById('bld-session-clear');
-        if (sessClear) sessClear.onclick = () => {
-          if (!confirm("Delete the auto-saved session and clear everything on screen?\n\nThis can't be undone.")) return;
-          objects.slice().forEach(o => scene.remove(o));
-          objects = []; selected = []; transformControl.detach();
-          historyTimeline = []; historyIndex = -1;
-          clearSession();
-          saveHistory(); updateStatus(); updateFloatingHUD();
-          banner("Scene cleared and saved session deleted.");
-        };
+        document.getElementById('bld-session-save').onclick = COMMANDS.save;
+        document.getElementById('bld-session-clear').onclick = newScene;
         updateSessionStatus();
         setInterval(updateSessionStatus, 15000);
 
         document.getElementById('bld-duplicate').onclick = duplicateSelected;
-        const frameSelBtn = document.getElementById('bld-frame-sel');
-        if (frameSelBtn) frameSelBtn.onclick = () => frameObjects(selected);
-        const frameAllBtn = document.getElementById('bld-frame-all');
-        if (frameAllBtn) frameAllBtn.onclick = () => frameObjects(null);
         document.getElementById('bld-settle').onclick = settleSelected;
         document.getElementById('bld-centre').onclick = centreSelected;
         document.getElementById('bld-delete').onclick = deleteSelected;
@@ -871,40 +844,6 @@
           btn.textContent = 'Keep original: ' + (mirrorKeepOriginal ? 'on' : 'off');
         };
         document.getElementById('bld-measure-clear').onclick = () => { clearMeasure(); banner("Measurement cleared."); };
-
-        // ── Screw Thread ──────────────────────────────────────────────
-        const linkSliderExact = (sliderId, exactId, valId, unit, decimals=1) => {
-          const slider = document.getElementById(sliderId);
-          const exact = document.getElementById(exactId);
-          const val = document.getElementById(valId);
-          if (!slider) return;
-          slider.oninput = e => {
-            const v = parseFloat(e.target.value);
-            if (val) val.textContent = v.toFixed(decimals) + (unit ? ' ' + unit : '');
-            if (exact) exact.value = v;
-          };
-          if (exact) exact.oninput = e => {
-            const v = parseFloat(e.target.value);
-            if (!isNaN(v)) { if (val) val.textContent = v.toFixed(decimals) + (unit ? ' ' + unit : ''); if (v >= slider.min && v <= slider.max) slider.value = v; }
-          };
-        };
-        linkSliderExact('thread-dia', 'thread-dia-exact', 'thread-dia-val', 'mm', 1);
-        linkSliderExact('thread-pitch', 'thread-pitch-exact', 'thread-pitch-val', 'mm', 1);
-        linkSliderExact('thread-len', 'thread-len-exact', 'thread-len-val', 'mm', 0);
-        document.querySelectorAll('#thread-type .toggle-btn').forEach(b => {
-          b.onclick = () => {
-            document.querySelectorAll('#thread-type .toggle-btn').forEach(x => x.classList.remove('active'));
-            b.classList.add('active');
-            const help = document.getElementById('thread-type-help');
-            if (help) help.textContent = b.dataset.tt === 'internal'
-              ? 'A cutting tool for a threaded hole. Position it where the hole goes, select it and your part, then Booleans → Cut to leave threads inside the hole (like a nut).'
-              : 'A threaded rod — like a bolt or screw. Use it as-is, or combine it with your part.';
-          };
-        });
-        document.querySelectorAll('#thread-hand .toggle-btn').forEach(b => {
-          b.onclick = () => { document.querySelectorAll('#thread-hand .toggle-btn').forEach(x => x.classList.remove('active')); b.classList.add('active'); };
-        });
-        document.getElementById('bld-thread-run').onclick = createScrewThread;
 
         document.getElementById('bld-group').onclick = groupSelected;
         document.getElementById('bld-ungroup').onclick = ungroupSelected;
@@ -922,7 +861,7 @@
           centerSnapEnabled = !centerSnapEnabled;
           const btn = e.currentTarget;
           btn.classList.toggle('active', centerSnapEnabled);
-          btn.innerHTML = btn.innerHTML.replace(/Center\/inline snap: (on|off)/, 'Center/inline snap: ' + (centerSnapEnabled ? 'on' : 'off'));
+          btn.innerHTML = btn.innerHTML.replace(/Line-up snap: (on|off)/, 'Line-up snap: ' + (centerSnapEnabled ? 'on' : 'off'));
           banner(centerSnapEnabled ? "Center/inline snapping on — drag a solid so its middle lines up with another." : "Center/inline snapping off.");
         };
 
@@ -931,10 +870,6 @@
         document.getElementById('shell-thick').oninput = e => document.getElementById('shell-thick-val').textContent = e.target.value + ' mm';
         document.getElementById('bld-shell-run').onclick = () => shellSelected(parseFloat(document.getElementById('shell-thick').value));
 
-        // Chamfer
-        document.getElementById('chamfer-size').oninput = e => document.getElementById('chamfer-size-val').textContent = e.target.value + ' mm';
-        document.getElementById('bld-chamfer-pick').onclick = () => { setActiveTool('fillet'); banner("Pick edges with the Fillet tool, then come back and Chamfer."); };
-        document.getElementById('bld-chamfer-run').onclick = () => chamferPickedEdges();
 
         // Array
         document.querySelectorAll('#array-type .toggle-btn').forEach(b => b.onclick = () => {
@@ -1017,8 +952,6 @@
             setActivePanelTab(b.dataset.tab);
           }
         });
-        document.getElementById('bld-select-all').onclick = selectAllObjects;
-        document.getElementById('bld-select-none').onclick = clearSelection;
         const container = document.getElementById('bld-viewport');
         window.addEventListener('resize', () => { camera.aspect = container.clientWidth/container.clientHeight; camera.updateProjectionMatrix(); renderer.setSize(container.clientWidth, container.clientHeight); });
       }
@@ -1026,21 +959,14 @@
       function updateStatus() { 
         document.getElementById('bld-count').textContent=objects.length; 
         const n = selected.length;
+        document.body.dataset.sel = n;
         document.getElementById('bld-sel').textContent = n === 0 ? "none" : (n === 1 ? "1 item" : n + " items");
         const mc = document.getElementById('multiselect-count'); if (mc) mc.textContent = n;
         const smc = document.getElementById('select-mini-count'); if (smc) smc.textContent = n;
-        // The Object (duplicate/delete) panel only makes sense once something is
-        // selected — and only for tools whose panel set includes it at all.
-        const wsEl = document.getElementById('sec-workspace');
-        if (wsEl) {
-          const toolShowsIt = activeTool === 'select'
-            ? (TAB_PANELS[activePanelTab] || []).includes('sec-workspace')
-            : (TOOL_PANELS[activeTool] || []).includes('sec-workspace');
-          wsEl.style.display = (toolShowsIt && n > 0) ? '' : 'none';
-        }
         updateLayersUI();
         // Keep the object browser in step with the scene.
         if (window.renderObjectBrowser) renderObjectBrowser();
+        checkPartsSoon();
       }
       function banner(msg) {
         const el=document.getElementById('bld-banner');

@@ -60,17 +60,24 @@
       // ── Canvas sizing / zoom ────────────────────────────────────────────────
       function sizeWrap() {
         if (!wrap) return;
+        clampPan();
+        const o = viewOrigin();
+        wrap.style.left = o.x + 'px'; wrap.style.top = o.y + 'px';
         wrap.style.width = (W * zoom) + 'px';
         wrap.style.height = (H * zoom) + 'px';
         view.style.width = (W * zoom) + 'px';
         view.style.height = (H * zoom) + 'px';
+        view.style.imageRendering = zoom >= 3 ? 'pixelated' : '';     // see real pixels when close in
+        drawRulers(); drawOverlay();
+        const ds = $('ps-status-size'); if (ds) ds.textContent = W + ' × ' + H + ' px';
         const zv = $('ps-zoom-val'); if (zv) zv.textContent = Math.round(zoom * 100) + '%';
       }
       function fitZoom() {
         const vp = $('paint-viewport'); if (!vp) return;
         // Leave room for the floating tool rail (top) and brush bar (bottom) so
         // "Fit" shows the whole canvas instead of tucking its edges under them.
-        const padX = 60, padY = vp.clientHeight > 520 ? 170 : 96;
+        const wide = wideScreen(), padX = wide ? 2 * RULER + 30 : 30, padY = wide ? 2 * RULER + 30 : vp.clientHeight > 520 ? 190 : 96;
+        panX = wide ? RULER / 2 : 0; panY = wide ? RULER / 2 : -14;
         zoom = Math.min((vp.clientWidth - padX) / W, (vp.clientHeight - padY) / H, 1);
         zoom = Math.max(0.05, zoom);
         sizeWrap();

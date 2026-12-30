@@ -12,13 +12,13 @@
       // four channels per layer adds up fast enough that repeated doubling asks
       // for far more memory than the file actually needs.
       function psdExport(name) {
-        const src = layers.filter(l => l.kind !== 'group' && l.canvas);
+        const src = layers.filter(l => l.kind !== 'group' && l.kind !== 'adjust' && l.canvas);
         if (!src.length) throw new Error('there are no layers to export');
         const n = W * H;
 
         // Pull every layer's channels first — needed for sizing and for writing.
         const planes = src.map(l => {
-          const d = l.ctx.getImageData(0, 0, W, H).data;
+          const d = shownPixels(l, 'psd').getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
           const a = new Uint8Array(n), r = new Uint8Array(n), g = new Uint8Array(n), b = new Uint8Array(n);
           for (let i = 0; i < n; i++) {
             r[i] = d[i*4]; g[i] = d[i*4+1]; b[i] = d[i*4+2]; a[i] = d[i*4+3];
@@ -63,7 +63,7 @@
           str('8BIM');
           str(psdBlendKey(p.layer.blend));
           u8(Math.round((p.layer.opacity != null ? p.layer.opacity : 1) * 255));
-          u8(0);                                   // clipping
+          u8(p.layer.clip ? 1 : 0);                // clipping
           u8(p.layer.visible === false ? 2 : 0);   // flags: bit 1 = hidden
           u8(0);                                   // filler
           const nm = names[k];
@@ -164,7 +164,7 @@
           const e = $('exp-ext'); if (e) e.textContent = '.' + ext;
           const row = $('exp-quality-row');
           // Quality is a lossy-format idea; PNG and PSD are both lossless.
-          if (row) row.style.display = (ext === 'png' || ext === 'psd') ? 'none' : '';
+          if (row) row.style.display = /^(png|psd|svg)$/.test(ext) ? 'none' : '';
           // A PSD is the whole layered document by definition, so the scope
           // toggle would be meaningless.
           const scope = $('exp-scope');
@@ -208,7 +208,8 @@
           if (expScope === 'layer') bits.push('Exporting "' + ((l && l.name) || 'current layer') + '" only.');
           else bits.push('Exporting all visible layers, flattened.');
           if (fmt === 'jpg') bits.push('JPG has no transparency — transparent areas become white.');
-          if (fmt === 'psd') bits.push('PSD keeps every layer separate, with its name, opacity and blend mode.');
+          if (fmt === 'psd') bits.push('PSD keeps every layer separate, with its name, opacity and blend mode. Adjustment layers are left out, so use PNG if you need their look.');
+          if (fmt === 'svg') bits.push('SVG keeps shapes as shapes, for Illustrator, Inkscape or a laser cutter. Pixels and text go in as pictures. Adjustment layers are left out.');
           n.textContent = bits.join(' ');
         }
         document.querySelectorAll('#exp-scope .toggle-btn').forEach(b => {
@@ -256,6 +257,12 @@
             }
             return;
           }
+          if ($('exp-format').value === 'svg') {
+            const only = expScope === 'layer' ? active() : null, a = document.createElement('a');
+            a.href = URL.createObjectURL(new Blob([svgExport(only)], { type: 'image/svg+xml' })); a.download = (nm || 'artwork') + '.svg';
+            document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+            banner('Saved ' + a.download + '.'); return;
+          }
           // doExport reads the name from the shared panel field, so set it for the
           // duration of this export. For a layer export we restore the previous
           // value afterwards, otherwise the layer's name would silently become the
@@ -289,11 +296,7 @@
             inp.files = dt.files;
             inp.dispatchEvent(new Event('change', { bubbles: true }));
             setMode('model');
-            // make sure the Create tab (which holds Image → 3D) is showing
-            const createTab = document.querySelector('#side-tabs button[data-tab="create"]');
-            if (createTab) createTab.click();
-            const sec = document.getElementById('sec-img3d');
-            if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            openBuilderDialog('img3d');
             banner('Sent to Image → 3D.');
           }, 'image/png');
         };
@@ -321,14 +324,15 @@
           setTimeout(() => window.ModelSmith3D.createImagePlane(url, mm), 60);
         };
 
-        $('pf-clear').onclick = () => {
-          if (!confirm('Clear all artwork? This cannot be undone.')) return;
-          layers = []; layerSeq = 1;
+        $('pf-clear').onclick = async () => {
+          if (histIndex > 0 && !await msAsk({ title: 'Start new artwork?', text: 'This clears every layer. You can still undo it until you close the app.', yes: 'Start new', danger: true })) return;
+          dropTransient();
           const bg = makeLayer('Background', 'raster');
           bg.ctx.fillStyle = '#ffffff'; bg.ctx.fillRect(0, 0, W, H);
-          layers.push(bg); activeId = bg.id;
-          history = []; histIndex = -1;
-          composite(); renderLayerList(); pushHistory(); banner('Cleared.');
+          const l1 = makeLayer('Layer 1', 'raster');
+          layers = [bg, l1]; activeId = l1.id; guides = { v: [], h: [] }; touchAll(); setObjects([]);
+          composite(); renderLayerList(); pushHistory('New artwork');
+          banner('New artwork. Undo brings the old one back.');
         };
 
         // keyboard (only while in paint mode)
@@ -343,7 +347,6 @@
           if (typing) return;
           if (inCapture) return;   // its own listeners handle Enter/Escape/input
           const k = e.key.toLowerCase();
-          const pick = (t) => setTool(t);
           // While text is live the canvas is the text field, so keystrokes must be
           // consumed here BEFORE any tool shortcut matching — otherwise typing "b"
           // would switch to the brush instead of adding a letter.
@@ -374,53 +377,57 @@
               syncTextCapture(); composite(); return;
             }
           }
-          if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
-          else if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); redo(); }
-          else if ((e.ctrlKey || e.metaKey) && k === 'd') { e.preventDefault(); clearSelection(); banner('Deselected.'); }
-          else if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'i') { e.preventDefault(); msImageOps.invertSel(); }
-          else if ((e.ctrlKey || e.metaKey) && k === 'a') {
-            e.preventDefault();
-            const m = new Uint8Array(W * H).fill(1);
-            selFromMask(m); composite(); banner('Selected the whole canvas.');
+          if (document.querySelector('.menu-drop.open, .mask-dialog.open, .bd-dialog.open, .fx-dialog.open')) return;
+          if (k === 'enter') {
+            if (xform) endTransform(true); else if (crop) applyCrop(); else if (polyPts) polyDone(); else if (tool === 'pen' && penPts.length) finishPen(); else return;
+            e.preventDefault(); return;
           }
-          // Tool shortcuts come from the shared keybind registry so they can be
-          // remapped from the settings cog. The literals below are only a fallback
-          // for the case where the registry hasn't loaded.
-          else if (window.Keys && Keys.is('paint','brush',e)) pick('brush');
-          else if (window.Keys && Keys.is('paint','pencil',e)) pick('pencil');
-          else if (window.Keys && Keys.is('paint','marker',e)) pick('marker');
-          else if (window.Keys && Keys.is('paint','airbrush',e)) pick('airbrush');
-          else if (window.Keys && Keys.is('paint','eraser',e)) pick('eraser');
-          else if (window.Keys && Keys.is('paint','fill',e)) pick('fill');
-          else if (window.Keys && Keys.is('paint','picker',e)) pick('picker');
-          else if (window.Keys && Keys.is('paint','selectTool',e)) pick('selrect');
-          else if (window.Keys && Keys.is('paint','moveTool',e)) pick('move');
-          else if (window.Keys && Keys.is('paint','text',e)) pick('text');
-          else if (window.Keys && Keys.is('paint','magic',e)) pick('magic');
-          else if (window.Keys && Keys.is('paint','clone',e)) pick('clone');
-          else if (window.Keys && Keys.is('paint','swapColors',e)) { const t = fg; fg = bg; bg = t; syncColorUI(); }
-          else if (!window.Keys && k === 'b') pick('brush');
-          else if (!window.Keys && k === 'e') pick('eraser');
-          else if (!window.Keys && k === 'v') pick('selrect')
-          else if (k === 'enter' && liveText) { e.preventDefault(); commitText(); }
-          else if (k === 'enter' && xform) { e.preventDefault(); commitTransform(); }
-          else if (k === 'escape') {
-            if (xform) { cancelTransform(); }
-            else if (liveText) { liveText = null; textDrag = null; composite(); banner('Text discarded.'); }
-            else if (penPts.length) { penPts = []; previewShape = null; composite(); }
-            else if (sel) { clearSelection(); banner('Deselected.'); }
+          if (k === 'escape') {
+            if (xform) endTransform(false); else if (crop) setTool('move'); else if (penPts.length) cancelPen(); else if (polyPts) { polyPts = null; drawOverlay(); }
+            else if (osel.length || vSel) setObjects([]); else if (sel) { clearSelection(); banner('Deselected.'); } else return;
+            e.preventDefault(); return;
           }
-          else if ((k === 'delete' || k === 'backspace') && tool === 'vedit' && vSel) {
-            const l = active();
-            if (l && l.kind === 'vector' && l.shapes[vSel.shapeIndex]) {
-              e.preventDefault();
-              l.shapes.splice(vSel.shapeIndex, 1);
-              vSel = null; renderVector(l); composite();
-              pushHistory(); renderLayerList(); banner('Shape deleted.');
-            }
+          if (k === 'backspace' && tool === 'pen' && penPts.length) { e.preventDefault(); penPts.pop(); if (penPts.length) penPreview(); else cancelPen(); return; }
+          if (e.ctrlKey || e.metaKey || e.altKey) return;
+          // Number keys set how see-through things are: the brush, or the layer.
+          if (/^[0-9]$/.test(k) && !e.shiftKey) {
+            const v = k === '0' ? 100 : +k * 10, r = $(RING_TOOLS.test(tool) ? 'ps-flow' : 'pl-opacity');
+            r.value = v; r.oninput({ target: r }); if (r.onchange) r.onchange({ target: r }); return;
           }
-          else if (k === 'enter' && tool === 'pen') finishPen();
+          // Shift and a tool's key steps through the tools that share it.
+          if (e.shiftKey && /^[a-z]$/.test(k)) {
+            const now = groupOf(tool), all = TOOL_GROUPS.flatMap(g => g.tools).map(x => x.t).filter(t => Keys.get('paint', KEY_ID[t] || t) === k);
+            if (all.length > 1 && !Keys.match('paint', e)) { const i = all.indexOf(tool); setTool(all[(i + 1) % all.length]); e.preventDefault(); }
+          }
         });
+
+                // What each shortcut does (the keys themselves are in 02-keybindings.js)
+        const size = (by) => () => { const r = $('ps-size'); r.value = +r.value + by * Math.max(1, Math.round(r.value / 10)); r.oninput({ target: r }); composite(); };
+        const native = (ev, cut) => (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === (cut ? 'x' : 'c')) return false; copyArt(cut); };
+        const lastOf = (id) => () => setTool(TOOL_GROUPS.find(g => g.id === id).last);
+        const defaultColors = () => { fg = { h: 0, s: 0, v: 0, a: 1 }; bg = { h: 0, s: 0, v: 1, a: 1 }; syncColorUI(); banner('Black and white.'); };
+        Object.assign(Keys.run.paint, {
+          undo, redo, history: () => msHistory.toggle(),
+          selectAll: press('ps-sel-all2'), deselect: press('ps-sel-none2'), invertSel: () => msImageOps.invertSel(),
+          open: press('pf-open'), export: () => openExportDialog('all'), newLayer: press('pl-add'), dupLayer: layerViaCopy,
+          moveTool: () => setTool('move'), hand: () => setTool('hand'), zoom: () => setTool('zoom'),
+          copy: native('copy', false), cut: native('cut', true),
+          paste: (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return false; pasteArt(); },     // the browser hands it over, see wireClipboard
+          clear: () => { if (tool === 'vedit' && vSel) deletePoint(); else if (tool === 'objsel') { if (osel.length) deleteObjects(); } else if (sel) clearPixels(); else return false; },
+          fillFg: () => fillPixels(fg), fillBg: () => fillPixels(bg),
+          defaultColors, mergeDown: press('pl-merge'), group: () => tool === 'objsel' && osel.length > 1 ? groupObjects(true) : $('pl-add-group').click(),
+          ungroup: () => groupObjects(false), clipLayer: toggleClip, layerUp: () => osel.length && tool === 'objsel' ? arrangeObjects('up') : $('pl-up').click(), layerDown: () => osel.length && tool === 'objsel' ? arrangeObjects('down') : $('pl-down').click(),
+          levels: () => addAdjustment('levels'), hueSat: () => addAdjustment('hue'), invertColors: press('pi-invert'),
+          nudgeLeft: (e) => nudge(-1, 0, e), nudgeRight: (e) => nudge(1, 0, e), nudgeUp: (e) => nudge(0, -1, e), nudgeDown: (e) => nudge(0, 1, e),
+          sizeDown: size(-1), sizeUp: size(1),
+          swapColors: () => $('dk-swap').click(),
+          zoomIn: press('ps-zoom-in'), zoomOut: press('ps-zoom-out'), zoomFit: press('ps-zoom-fit'),
+          panel: () => msLayout.toggleSide(), shortcuts: () => openShortcuts()
+        });
+        [['objectTool', 'object'], ['marquee', 'marquee'], ['lasso', 'lasso'], ['brush', 'paint'], ['fill', 'ink'], ['shapeTool', 'vector']].forEach(([k, g]) => { Keys.run.paint[k] = lastOf(g); });
+        Keys.run.paint.tone = () => setTool(tool === 'dodge' ? 'burn' : 'dodge');
+        ['pencil', 'eraser', 'picker', 'magic', 'transform', 'text', 'clone', 'pen', 'crop']
+          .forEach(t => { Keys.run.paint[t] = () => setTool(t); });
 
         window.addEventListener('resize', () => { if ($('paint-app').style.display !== 'none') sizeWrap(); });
       

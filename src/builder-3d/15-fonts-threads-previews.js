@@ -68,16 +68,6 @@
       // result. Kept deliberately cheap: previews use coarser detail than the
       // final build, since they re-run on every slider move.
       window.MS_PREVIEW = {
-        thread: () => {
-          const g = (id, d) => { const e = document.getElementById(id); return e ? parseFloat(e.value) : d; };
-          const t = document.getElementById('thread-type');
-          const internal = t ? t.value === 'internal' : false;
-          const hand = document.getElementById('thread-hand');
-          const handedness = hand ? (hand.querySelector('.active') ? hand.querySelector('.active').dataset.hand : 'right') : 'right';
-          const pitch = g('thread-pitch', 1.5), length = g('thread-len', 20);
-          if (pitch <= 0 || pitch >= length) return null;
-          return buildThreadGeometry({ diameter: g('thread-dia', 10), pitch, length, internal, handedness });
-        },
         text3d: () => {
           const txt = (document.getElementById('text3d-input') || {}).value || '';
           if (!txt.trim()) return null;
@@ -121,7 +111,7 @@
             res: Math.min(80, parseInt(el('img3d-res', 160), 10)),   // coarse preview
             smooth: parseInt(el('img3d-rsmooth', 1), 10) || 0,
             flatten: parseInt(el('img3d-flatten', 0), 10) || 0,
-            invert: (document.getElementById('img3d-invert') || {}).checked || false
+            invert: !document.getElementById('img3d-invert').checked
           });
         }
       };
@@ -131,19 +121,10 @@
           diameter = 10,     // outer (major) diameter
           pitch = 1.5,       // distance between adjacent crests
           length = 20,       // axial length
-          internal = false,  // internal (nut) vs external (bolt)
           handedness = 'right'
         } = opts;
 
-        // Internal threads are only ever used as a CSG cutting tool (Booleans →
-        // Cut). The boolean engine here is a simple BSP-tree CSG, which gets
-        // unreliable — producing a torn, self-intersecting mess instead of a
-        // clean hole — when one operand is a fine, high-poly helix. External
-        // threads never go through a boolean (used standalone as a rod), so
-        // they can stay at full smoothness; internal ones are deliberately
-        // coarser to give the boolean engine a fighting chance.
-        const radialSegments = opts.radialSegments || (internal ? 18 : 32);
-        const stepsPerPitch = internal ? 6 : 12;
+        const radialSegments = 48, stepsPerPitch = 12;
 
         const majorR = diameter / 2;
         const threadDepth = Math.min(pitch * 0.6134, majorR * 0.6); // ISO metric-ish depth
@@ -208,39 +189,6 @@
         geo.computeVertexNormals();
         geo.center();
         return geo;
-      }
-
-      function createScrewThread() {
-        const diameter = parseFloat(document.getElementById('thread-dia').value) || 10;
-        const pitch = parseFloat(document.getElementById('thread-pitch').value) || 1.5;
-        const length = parseFloat(document.getElementById('thread-len').value) || 20;
-        const internal = (document.querySelector('#thread-type .toggle-btn.active') || {}).dataset?.tt === 'internal';
-        const handedness = (document.querySelector('#thread-hand .toggle-btn.active') || {}).dataset?.th || 'right';
-
-        if (pitch >= length) return banner("⚠️ Pitch must be smaller than the length.");
-        if (internal && (length / pitch) > 40) {
-          banner("⚠️ That's a lot of turns for one cut — a shorter length or coarser pitch cuts more reliably. Building anyway…");
-        } else {
-          banner("Building thread…");
-        }
-        setTimeout(() => {
-          try {
-            const geo = buildThreadGeometry({ diameter, pitch, length, internal, handedness });
-            const clean = makeGeometryCSGReady(geo);
-            const mesh = new THREE.Mesh(clean, new THREE.MeshStandardMaterial({ color: 0xb8b0a0, roughness: 0.5, metalness: 0.1, side: THREE.DoubleSide }));
-            mesh.geometry.computeBoundingBox();
-            const h = (mesh.geometry.boundingBox.max.z - mesh.geometry.boundingBox.min.z) / 2;
-            mesh.position.z = h + 0.01;
-            mesh.castShadow = true; mesh.receiveShadow = true;
-            scene.add(mesh); objects.push(mesh);
-            selected.forEach(o => setEmissive(o, 0x000000));
-            selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
-            saveHistory(); updateStatus(); updateFloatingHUD();
-            banner(`Created ${internal ? 'internal' : 'external'} thread — ⌀${diameter}mm, ${pitch}mm pitch, ${length}mm long.`);
-          } catch (err) {
-            console.error(err); banner("⚠️ Couldn't build that thread — try different settings.");
-          }
-        }, 30);
       }
 
       // ── Glyph hole detection ────────────────────────────────────────────────
@@ -495,7 +443,7 @@
           mesh.position.z = 12; mesh.castShadow = true; mesh.receiveShadow = true;
           scene.add(mesh); objects.push(mesh);
           selected.forEach(o => setEmissive(o, 0x000000));
-          selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh);
+          selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh);
           saveHistory(); updateStatus(); updateFloatingHUD();
           banner(`Added 3D text "${text}".`);
         } catch (err) {

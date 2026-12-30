@@ -1,33 +1,12 @@
 
     // ── Command search (Ctrl+K) ───────────────────────────────────────────────
     // One box that finds any command in the current workspace — every menu item
-    // plus the 2D tools — so nothing has to be hunted for. It reads the live
-    // menu bar, so new menu items appear here automatically.
+    // so nothing has to be hunted for. It reads the menus' own list, so new
+    // menu items appear here automatically.
     (function () {
       let box = null, input = null, list = null, items = [], shown = [], cur = 0;
       const is2D = () => { const pa = document.getElementById('paint-app'); return pa && pa.style.display !== 'none'; };
-      function collect() {
-        const out = [];
-        const root = is2D() ? document.getElementById('paint-app') : document.getElementById('model-app');
-        const bars = root ? root.querySelectorAll('.menu-btn') : [];
-        bars.forEach(mb => {
-          const drop = mb.parentElement.querySelector('.menu-drop'); if (!drop) return;
-          let section = '';
-          [...drop.children].forEach(ch => {
-            if (ch.classList.contains('menu-label')) { section = ch.textContent.trim(); return; }
-            if (ch.classList.contains('menu-sep')) { section = ''; return; }
-            if (!ch.classList.contains('menu-item')) return;
-            const label = (ch.querySelector('span:not(.mi-ic):not(.mi-key)') || ch).textContent.trim();
-            const key = ch.querySelector('.mi-key') ? ch.querySelector('.mi-key').textContent : '';
-            out.push({ label, where: mb.textContent.trim() + (section ? ' › ' + section : ''), key, run: () => ch.click(),
-                       adv: document.body.classList.contains('ms-simple') && ch.classList.contains('mi-adv') });
-          });
-        });
-        if (is2D() && window.msPaintTools) msPaintTools.list().forEach(t => out.push({
-          label: t.label.replace(/\s*\(.*?\)\s*$/, '').replace(/ — .*/, ''), where: 'Tool', key: (t.label.match(/\(([^)]+)\)\s*$/) || [])[1] || '',
-          run: () => msPaintTools.set(t.t) }));
-        return out;
-      }
+      const collect = () => msMenus.list(is2D() ? 'paint' : 'model');
       function score(q, text) {
         if (!q) return 1;
         text = text.toLowerCase();
@@ -39,7 +18,7 @@
       }
       function render() {
         const q = input.value.trim().toLowerCase();
-        shown = items.map(it => ({ it, s: Math.max(score(q, it.label), score(q, it.where + ' ' + it.label) * 0.6) }))
+        shown = items.map(it => ({ it, s: Math.max(score(q, it.label), score(q, it.where + ' ' + it.label) * 0.6, q && it.find.includes(q) ? 60 : 0) }))
           .filter(x => x.s > 0).sort((a, b) => b.s - a.s).slice(0, 40).map(x => x.it);
         cur = Math.min(cur, Math.max(0, shown.length - 1));
         list.innerHTML = shown.length ? '' : '<div class="cp-empty">No matching command</div>';
@@ -72,6 +51,7 @@
           else if (e.key === 'ArrowUp') { e.preventDefault(); cur = Math.max(0, cur - 1); mark(); }
           else if (e.key === 'Enter') { e.preventDefault(); go(cur); }
           else if (e.key === 'Escape') { e.preventDefault(); close(); }
+          else if (Keys.is(Keys.scopeNow(), 'palette', e)) { e.preventDefault(); close(); }
           e.stopPropagation();
         };
       }
@@ -83,11 +63,7 @@
       }
       function close() { if (box) box.classList.remove('open'); }
       window.openCommandPalette = open;
-      window.addEventListener('keydown', (e) => {
-        const scope = is2D() ? 'paint' : 'model';
-        const hit = window.Keys ? Keys.is(scope, 'palette', e) : ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k');
-        if (hit) { e.preventDefault(); e.stopPropagation(); (box && box.classList.contains('open')) ? close() : open(); }
-      }, true);
+      Keys.run.model.palette = Keys.run.paint.palette = open;
       function wire() { const b = document.getElementById('cmd-open'); if (b) b.onclick = open; }
       if (document.readyState !== 'loading') wire(); else document.addEventListener('DOMContentLoaded', wire);
     })();

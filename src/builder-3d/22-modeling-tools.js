@@ -6,7 +6,7 @@
       function registerSolid(mesh, selectIt) {
         mesh.castShadow = true; mesh.receiveShadow = true;
         scene.add(mesh); objects.push(mesh);
-        if (selectIt) { objects.forEach(o => setEmissive(o, 0x000000)); selected = [mesh]; setEmissive(mesh, 0x0e3d44); attachGizmoTarget(mesh); }
+        if (selectIt) { objects.forEach(o => setEmissive(o, 0x000000)); selected = [mesh]; setEmissive(mesh, 0x12100e); attachGizmoTarget(mesh); }
       }
 
       // Helper: pull a mesh's triangles into world space as [{x,y,z}×3] arrays.
@@ -176,18 +176,6 @@
         }, 30);
       }
 
-      // ── CHAMFER (flat bevel on picked edges) ────────────────────────────────
-      // Reuses the fillet edge picker but cuts a flat bevel instead of a round.
-      // Implemented as a small boolean: build a cutting prism along each picked
-      // edge, angled at 45°, and subtract. For robustness we approximate by
-      // scaling the fillet with a single-segment (flat) profile.
-      function chamferPickedEdges(size) {
-        if (!filletState.mesh) return banner("⚠️ Pick edges with the Fillet tool first, then chamfer.");
-        if (filletState.picked.size === 0) return banner("⚠️ Click at least one edge to pick it.");
-        // Pass chamfer=true straight through so the deferred geometry work uses the
-        // flat-bevel profile (no reliance on a global that could reset early).
-        filletPickedEdges(true);
-      }
 
       // ── ARRAY / PATTERN ─────────────────────────────────────────────────────
       // Linear: N copies spaced by (dx,dy,dz) mm. Circular: N copies revolved
@@ -196,7 +184,7 @@
         // Array works on solids AND baked sketch layers (so you can lay out a row or
         // grid of holes/perforations to cut later).
         const targets = selected.filter(o => o.geometry || o.userData.isSketch);
-        if (!targets.length) return banner("⚠️ Select a solid or a baked sketch to array.");
+        if (!targets.length) return banner("⚠️ Select a solid or a sketch to repeat.");
         if (count < 2) return banner("⚠️ Count must be 2 or more.");
         detachGroupPivot();
         const made = [];
@@ -222,7 +210,7 @@
 
       function arrayCircular(count) {
         const targets = selected.filter(o => o.geometry || o.userData.isSketch);
-        if (!targets.length) return banner("⚠️ Select a solid or a baked sketch to array.");
+        if (!targets.length) return banner("⚠️ Select a solid or a sketch to repeat.");
         if (count < 2) return banner("⚠️ Count must be 2 or more.");
         detachGroupPivot();
 
@@ -374,7 +362,7 @@
       function revolveSketch(segmentsCount, degrees, axis, offset) {
         // find a baked sketch layer to revolve
         const sketchGrp = [...selected, ...objects].find(o => o.userData && o.userData.isSketch && o.userData.shapes);
-        if (!sketchGrp) return banner("⚠️ Bake a sketch first (a closed profile), select it, then Revolve.");
+        if (!sketchGrp) return banner("⚠️ Finish a closed sketch first, select it, then Revolve.");
         const shapes = sketchGrp.userData.shapes;
         if (!shapes || !shapes.length) return banner("⚠️ That sketch has no closed profile.");
         try {
@@ -548,7 +536,7 @@
           rings.push(pts.map(p => new THREE.Vector3(p.x, p.y, 0).applyMatrix4(tf)));
         });
 
-        if (rings.length < 2) return banner("⚠️ Loft needs two profiles — pick two solid faces (Push/Pull tool), or select two baked sketches, or one of each.");
+        if (rings.length < 2) return banner("⚠️ Loft needs two profiles — pick two solid faces (Push/Pull tool), or select two sketches, or one of each.");
 
         try {
           let A = rings[0].slice();
@@ -663,20 +651,47 @@
       }
 
       function restoreStateFromSnapshot(snapshot) {
+        const idOf = (o) => o.userData.msId;
+        const picked = selected.map(idOf), before = new Set(objects.map(idOf));
+        xrayClearAll();
         detachGroupPivot();
         transformControl.detach(); selected = [];
-        objects.forEach(obj => scene.remove(obj));
-        objects = snapshot.map(obj => {
-          const res = obj.clone();
-          if (obj.geometry) res.geometry = obj.geometry.clone();
-          if (obj.material) {
-            if (Array.isArray(obj.material)) res.material = obj.material.map(m => m.clone());
-            else res.material = obj.material.clone();
-          }
-          res.userData = cloneUserData(obj.userData);
-          res.name = obj.name;
-          scene.add(res); return res;
+        clearPushPullFaceHighlight();
+        const editing = activeTool === 'fillet' && filletState.mesh && idOf(filletState.mesh);
+        resetFillet();
+        // Parts this step didn't touch stay as they are. The ones that did change
+        // still share geometry with what's on the graphics card where they can.
+        const now = new Map(objects.map(o => [idOf(o), o])), stay = new Set();
+        snapshot.forEach(s => { const o = now.get(idOf(s)); if (o && sameObject(o, s)) stay.add(o); });
+        const live = new Map();
+        objects.forEach(o => {
+          if (stay.has(o)) return;
+          scene.remove(o);
+          o.traverse(c => { if (c.geometry) live.set(snapshotGeometry(c.geometry), c.geometry); });
         });
+        const reuse = (snap) => {
+          const g = live.get(snap);
+          if (g) { live.delete(snap); return g; }
+          const copy = snap.clone();
+          _geoSnaps.set(copy, { sig: geometrySignature(copy), snap });
+          return copy;
+        };
+        objects = snapshot.map(s => {
+          const o = now.get(idOf(s));
+          if (stay.has(o)) return o;
+          const made = deepClone(s, reuse); scene.add(made); return made;
+        });
+        // Keep hold of what was selected; if that has gone, take what came back.
+        if (['select', 'slice', 'mold'].includes(activeTool)) {
+          selected = objects.filter(o => picked.includes(idOf(o)));
+          if (!selected.length) selected = objects.filter(o => !before.has(idOf(o)));
+        }
+        refreshSelectionVisual();
+        if (activeTool === 'slice' && sliceState.armed) transformControl.attach(sliceState.planeHelper);
+        else attachGizmoToSelection();
+        if (editing) {                    // stay on the same part so more edges can be picked
+          const same = objects.find(o => idOf(o) === editing);
+          if (same) { selected = [same]; beginFilletEdgePicking(); }
+        }
         updateStatus(); updateFloatingHUD();
       }
-
